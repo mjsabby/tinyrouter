@@ -1,0 +1,18 @@
+[package]
+name = "boot"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[features]
+configured = []
+bringup-diag = ["drivers/bringup-diag"]
+
+[target.'cfg(target_os = "uefi")'.dependencies]
+hal = { path = "../hal" }
+drivers = { path = "../drivers" }
+router = { path = "../router" }
+
+[lints]
+workspace = true

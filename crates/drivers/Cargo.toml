@@ -1,0 +1,16 @@
+[package]
+name = "drivers"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hal = { path = "../hal" }
+router = { path = "../router" }
+
+[features]
+bringup-diag = []
+
+[lints]
+workspace = true

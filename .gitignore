@@ -1,0 +1,7 @@
+/target/
+/config/
+*.key
+*.img
+*.EFI
+*.efi
+__pycache__/

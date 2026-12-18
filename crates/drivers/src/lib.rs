@@ -1,0 +1,214 @@
+#![no_std]
+
+mod e1000;
+mod igc;
+mod realtek;
+mod ring;
+
+use core::sync::atomic::{Ordering, fence};
+use hal::{
+    Dma,
+    pci::{Device, Mmio},
+};
+pub use ring::SLAB_SIZE;
+use ring::{Rings, next};
+pub use router::NicDriver;
+use router::{Mac, PacketBuf};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Chip {
+    E1000,
+    E1000e,
+    Igc,
+    Rtl8168,
+    Rtl8125,
+}
+
+impl Chip {
+    pub fn detect(d: &Device) -> Option<Self> {
+        match (d.vendor, d.device) {
+            (0x8086, 0x100e) => Some(Self::E1000),
+            (0x8086, 0x10d3) => Some(Self::E1000e),
+            (0x8086, 0x125b | 0x125c | 0x125d | 0x15f3) => Some(Self::Igc),
+            (0x10ec, 0x8168) => Some(Self::Rtl8168),
+            (0x10ec, 0x8125) => Some(Self::Rtl8125),
+            _ => None,
+        }
+    }
+}
+
+pub struct Nic {
+    chip: Chip,
+    device: Device,
+    regs: Mmio,
+    mac: Mac,
+    rings: Rings,
+    stalled: Option<u64>,
+    offline: bool,
+}
+
+impl Nic {
+    pub fn attach(mut device: Device, slab: Dma) -> Result<Self, &'static str> {
+        let chip = Chip::detect(&device).ok_or("unsupported PCI ID")?;
+        let size = match chip {
+            Chip::Rtl8168 => 0x100,
+            Chip::Rtl8125 => 0x4802,
+            Chip::E1000 | Chip::E1000e => 0x6000,
+            Chip::Igc => 0xe100,
+        };
+        let regs = device
+            .prepare(size, !matches!(chip, Chip::E1000))
+            .ok_or("PCI BAR, interrupts or ASPM")?;
+        let rings = Rings::new(slab).ok_or("invalid DMA region")?;
+        let mut nic = Self {
+            chip,
+            device,
+            regs,
+            rings,
+            mac: [0; 6],
+            stalled: None,
+            offline: true,
+        };
+        nic.restart()?;
+        Ok(nic)
+    }
+
+    fn restart(&mut self) -> Result<(), &'static str> {
+        self.offline = true;
+        if !self.device.disable_dma() {
+            return Err("PCI master did not stop");
+        }
+        let result = match self.chip {
+            Chip::E1000 | Chip::E1000e => {
+                e1000::init(&self.regs, &self.rings, self.chip, &mut self.device)
+            }
+            Chip::Igc => igc::init(&self.regs, &self.rings, &mut self.device),
+            Chip::Rtl8168 | Chip::Rtl8125 => {
+                realtek::init(&self.regs, &self.rings, self.chip, &mut self.device)
+            }
+        };
+        let mac = result.inspect_err(|_| {
+            self.device.disable_dma();
+        })?;
+        if mac == [0; 6] || mac[0] & 1 != 0 || (self.mac != [0; 6] && self.mac != mac) {
+            self.device.disable_dma();
+            return Err("invalid or changed permanent address");
+        }
+        self.rings.head = 0;
+        self.rings.tail = 0;
+        self.rings.clean = 0;
+        self.rings.split = false;
+        self.stalled = None;
+        self.mac = mac;
+        self.offline = false;
+        Ok(())
+    }
+}
+
+impl NicDriver for Nic {
+    fn mac_addr(&self) -> Mac {
+        self.mac
+    }
+    fn link_up(&self) -> bool {
+        if self.offline {
+            return false;
+        }
+        match self.chip {
+            Chip::E1000 | Chip::E1000e | Chip::Igc => {
+                let s = self.regs.read32(8);
+                s != u32::MAX && s & 2 != 0
+            }
+            Chip::Rtl8168 | Chip::Rtl8125 => {
+                let s = self.regs.read8(0x6c);
+                s != u8::MAX && s & 2 != 0
+            }
+        }
+    }
+
+    fn poll_link(&mut self, now: u64) -> bool {
+        let up = self.link_up();
+        if self.offline || self.rings.clean == self.rings.tail {
+            self.stalled = None;
+            return up;
+        }
+        if up && now.saturating_sub(*self.stalled.get_or_insert(now)) < 2000 {
+            return true;
+        }
+        // Some controllers never complete outstanding TX after carrier loss.
+        // Reset the controller before reusing descriptors; report down for
+        // one sample so the router also invalidates the neighbor cache.
+        hal::serialln!("TX stalled, resetting {:02x?}", self.mac);
+        if let Err(reason) = self.restart() {
+            hal::serialln!("port offline: {reason}");
+        }
+        false
+    }
+
+    fn mtu(&self) -> u16 {
+        1500
+    }
+
+    fn try_rx(&mut self) -> Option<PacketBuf> {
+        if self.offline {
+            return None;
+        }
+        let pkt = match self.chip {
+            Chip::E1000 | Chip::E1000e => e1000::receive(&self.regs, &mut self.rings),
+            Chip::Igc => igc::receive(&self.regs, &mut self.rings),
+            Chip::Rtl8168 | Chip::Rtl8125 => realtek::receive(&mut self.rings),
+        };
+        #[cfg(feature = "bringup-diag")]
+        if let Some(frame) = &pkt {
+            hal::serialln!(
+                "rx {:02x?} {} {:02x?}",
+                self.mac,
+                frame.bytes().len(),
+                frame
+                    .bytes()
+                    .get(..frame.bytes().len().min(54))
+                    .unwrap_or_default()
+            );
+        }
+        pkt
+    }
+
+    fn try_tx(&mut self, pkt: PacketBuf) -> Result<(), PacketBuf> {
+        let r = &mut self.rings;
+        if self.offline || next(r.tail) == r.clean || !(14..=1514).contains(&pkt.bytes().len()) {
+            return Err(pkt);
+        }
+        let len = r.transmit(&pkt);
+        match self.chip {
+            Chip::E1000 | Chip::E1000e => e1000::transmit(&self.regs, r, len),
+            Chip::Igc => igc::transmit(&self.regs, r, len),
+            Chip::Rtl8168 | Chip::Rtl8125 => realtek::transmit(&self.regs, r, self.chip, len),
+        }
+        Ok(())
+    }
+
+    fn reclaim_tx(&mut self) {
+        if self.offline {
+            return;
+        }
+        let r = &mut self.rings;
+        let old = r.clean;
+        while r.clean != r.tail {
+            let done = match self.chip {
+                Chip::E1000 | Chip::E1000e | Chip::Igc => r.tx.read(r.clean, 3) & 1 != 0,
+                Chip::Rtl8168 | Chip::Rtl8125 => r.tx.read(r.clean, 0) & realtek::OWN == 0,
+            };
+            if !done {
+                break;
+            }
+            fence(Ordering::Acquire);
+            r.clean = next(r.clean);
+        }
+        if old != r.clean {
+            self.stalled = None;
+        }
+        // 8168 can lose a TxPoll during a burst. Re-kick only on progress.
+        if old != r.clean && r.clean != r.tail && matches!(self.chip, Chip::Rtl8168) {
+            realtek::kick(&self.regs, self.chip);
+        }
+    }
+}

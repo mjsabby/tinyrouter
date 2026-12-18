@@ -1,0 +1,9 @@
+[net]
+offline = true
+
+[target.x86_64-unknown-uefi]
+rustflags = ["-C", "link-arg=/timestamp:0", "-C", "link-arg=/debug:none"]
+
+[alias]
+xtask = "run --quiet --locked -p xtask --"
+efi = "build --locked --release --target x86_64-unknown-uefi -p boot"

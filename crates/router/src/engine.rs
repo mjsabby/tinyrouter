@@ -1,0 +1,765 @@
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use crate::dhcp::{Clients, Pool};
+use crate::flow::{FIRST_DYNAMIC, Key, MAX_FLOWS, MAX_RULES, Rule, Table};
+use crate::neighbor::{Address, Cache, link_local, multicast_mac};
+use crate::packet::*;
+use crate::{Config, MANAGEMENT_PORT, MAX_PORTS, NicDriver};
+
+pub(crate) const WAN: usize = 0;
+
+#[derive(Clone, Copy, Default)]
+pub struct PortStats {
+    pub rx: u64,
+    pub tx: u64,
+    pub drops: u64,
+}
+
+pub struct Stats {
+    pub ports: [PortStats; MAX_PORTS],
+    pub local_tcp_dropped: u64,
+}
+
+pub(crate) struct Port {
+    pub mac: Mac,
+    pub up: bool,
+    pub mtu: u16,
+    pub v4: Option<(Ipv4Addr, u8)>,
+    pub link: Address,
+    pub global: Address,
+    pub cache: Cache,
+    pub leases: Pool,
+    pub announce_at: u64,
+    pub retired: Option<(Ipv6Addr, u64)>,
+}
+
+impl Port {
+    const fn new() -> Self {
+        Self {
+            mac: [0; 6],
+            up: false,
+            mtu: 1500,
+            v4: None,
+            link: Address::NONE,
+            global: Address::NONE,
+            cache: Cache::new(),
+            leases: Pool::new(),
+            announce_at: 0,
+            retired: None,
+        }
+    }
+
+    pub fn on_link(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(a) => self.v4.is_some_and(|(own, len)| host4(own, len, a)),
+            IpAddr::V6(a) => {
+                a.is_unicast_link_local()
+                    || self
+                        .global
+                        .ready()
+                        .is_some_and(|own| routable6(a) && prefix6(own, a, 64))
+            }
+        }
+    }
+
+    fn owns(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(a) => self.v4.is_some_and(|(own, _)| own == a),
+            IpAddr::V6(a) => self.link.ready() == Some(a) || self.global.ready() == Some(a),
+        }
+    }
+}
+
+pub(crate) fn host4(own: Ipv4Addr, len: u8, a: Ipv4Addr) -> bool {
+    if !unicast4(a) || !prefix4(a, own, len) {
+        return false;
+    }
+    let mask = u32::MAX.checked_shr(u32::from(len)).unwrap_or(0);
+    let host = a.to_bits() & mask;
+    len >= 31 || (host != 0 && host != mask)
+}
+
+pub struct RouterEngine<const N: usize = MAX_FLOWS> {
+    pub stats: Stats,
+    pub(crate) cfg: Config,
+    ports: [Port; MAX_PORTS],
+    count: usize,
+    pub(crate) nat: Table<N, N>,
+    pub(crate) fw: Table<N>,
+    pub(crate) rules: [Option<Rule>; MAX_RULES],
+    pub(crate) clients: Clients,
+    pub(crate) gw4: Option<Ipv4Addr>,
+    pub(crate) gw6: Option<Ipv6Addr>,
+    pub(crate) gw_until: u64,
+    pub(crate) slaac: Option<(Ipv6Addr, u64)>,
+    pub(crate) prefix: Option<(Ipv6Addr, u8)>,
+    pub(crate) preferred: u64,
+    pub(crate) valid: u64,
+    pub(crate) last_nonce: u64,
+    pub(crate) issued: u64,
+    pub(crate) now: u64,
+    pub(crate) started: u64,
+    pub(crate) reboot: bool,
+    errors_left: u8,
+    tick_at: u64,
+}
+
+impl<const N: usize> Default for RouterEngine<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> RouterEngine<N> {
+    pub const fn new() -> Self {
+        Self {
+            stats: Stats {
+                ports: [PortStats {
+                    rx: 0,
+                    tx: 0,
+                    drops: 0,
+                }; MAX_PORTS],
+                local_tcp_dropped: 0,
+            },
+            cfg: Config::DEFAULT,
+            ports: [const { Port::new() }; MAX_PORTS],
+            count: 0,
+            nat: Table::new(),
+            fw: Table::new(),
+            rules: [None; MAX_RULES],
+            clients: Clients::new(),
+            gw4: None,
+            gw6: None,
+            gw_until: u64::MAX,
+            slaac: None,
+            prefix: None,
+            preferred: 0,
+            valid: 0,
+            last_nonce: 0,
+            issued: 0,
+            now: 0,
+            started: 0,
+            reboot: false,
+            errors_left: 0,
+            tick_at: 0,
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        cfg: Config,
+        nics: &[impl NicDriver],
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if self.count != 0
+            || !(2..=MAX_PORTS).contains(&nics.len())
+            || !(1..=MAX_FLOWS).contains(&N)
+        {
+            return Err("invalid engine size, port count or repeated start");
+        }
+        cfg.validate()?;
+        if cfg.ports[0].is_some()
+            && !cfg
+                .ports
+                .iter()
+                .flatten()
+                .copied()
+                .eq(nics.iter().map(NicDriver::mac_addr))
+        {
+            return Err("WAN/LAN MAC order or interface count does not match ports");
+        }
+        self.cfg = cfg;
+        self.started = now;
+        self.now = now;
+        self.last_nonce = u64::from(cfg.epoch) << 32;
+        self.issued = self.last_nonce;
+        for (i, (p, nic)) in self.ports.iter_mut().zip(nics).enumerate() {
+            p.mac = nic.mac_addr();
+            if !unicast_mac(p.mac)
+                || nics.iter().take(i).any(|d| d.mac_addr() == p.mac)
+                || !(1280..=2034).contains(&nic.mtu())
+            {
+                return Err("invalid MAC, duplicate MAC or unsupported MTU");
+            }
+            p.link.set(Some(link_local(p.mac)));
+            p.up = nic.link_up();
+            p.mtu = nic.mtu();
+            if i != WAN {
+                let offset = (i.saturating_sub(1) as u32) << 8;
+                let a = Ipv4Addr::from_bits(
+                    cfg.lan
+                        .to_bits()
+                        .checked_add(offset)
+                        .ok_or("LAN overflow")?,
+                );
+                if !a.is_private() || !host4(a, 24, a) {
+                    return Err("LAN must be an RFC1918 /24 host");
+                }
+                p.v4 = Some((a, 24));
+            }
+        }
+        self.count = nics.len();
+        if self.set_wan4(cfg.wan).is_none() {
+            self.count = 0;
+            return Err("invalid or overlapping WAN network");
+        }
+        self.gw6 = cfg.wan6.map(|(_, g)| g);
+        self.ports[WAN].global.set(cfg.wan6.map(|(a, _)| a));
+        self.delegate(cfg.prefix, u64::MAX, u64::MAX);
+        self.clients.init(self.ports[WAN].mac, now, cfg.epoch);
+        Ok(())
+    }
+
+    pub fn poll_step<D: NicDriver>(&mut self, nics: &mut [D], now: u64) {
+        if self.count == 0 || self.count != nics.len() || self.reboot {
+            return;
+        }
+        self.now = self.now.max(now);
+        let mut p = Poll { r: self, io: nics };
+        for nic in &mut *p.io {
+            nic.reclaim_tx();
+        }
+        if p.r.now >= p.r.tick_at {
+            p.r.tick_at = p.r.now.saturating_add(100);
+            p.r.errors_left = 16;
+            p.r.nat.sweep(p.r.now);
+            p.r.fw.sweep(p.r.now);
+            for (i, nic) in p.io.iter_mut().enumerate() {
+                let up = nic.poll_link(p.r.now);
+                if let Some(port) = p.r.port_mut(i) {
+                    if up && !port.up {
+                        port.announce_at = 0;
+                        port.link.restart();
+                        port.global.restart();
+                    } else if !up && port.up {
+                        port.cache.flush(false);
+                        port.cache.flush(true);
+                    }
+                    port.up = up;
+                }
+            }
+            p.dhcp_tick();
+            p.neighbor_tick();
+        }
+        for i in 0..p.r.count {
+            for _ in 0..16 {
+                let Some(pkt) = p.io.get_mut(i).and_then(NicDriver::try_rx) else {
+                    break;
+                };
+                let Some(stats) = p.r.stats.ports.get_mut(i) else {
+                    break;
+                };
+                stats.rx = stats.rx.saturating_add(1);
+                let before = stats.drops;
+                if p.receive(i, pkt).is_none()
+                    && p.r.stats.ports.get(i).is_some_and(|s| s.drops == before)
+                {
+                    p.dropped(i);
+                }
+                if p.r.reboot {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn reboot_requested(&self) -> bool {
+        self.reboot
+    }
+
+    pub fn active_flows(&self) -> (usize, usize) {
+        (self.nat.active(self.now), self.fw.active(self.now))
+    }
+
+    pub(crate) fn links(&self) -> &[Port] {
+        self.ports.get(..self.count).unwrap_or_default()
+    }
+
+    pub(crate) fn port(&self, i: usize) -> Option<&Port> {
+        self.links().get(i)
+    }
+
+    pub(crate) fn port_mut(&mut self, i: usize) -> Option<&mut Port> {
+        self.ports.get_mut(..self.count)?.get_mut(i)
+    }
+
+    pub(crate) fn owns(&self, ip: IpAddr) -> bool {
+        self.links().iter().any(|p| p.owns(ip))
+    }
+
+    pub(crate) fn lan_host(&self, ip: IpAddr) -> bool {
+        !self.owns(ip) && self.links().iter().skip(1).any(|p| p.on_link(ip))
+    }
+
+    pub(crate) fn set_wan4(&mut self, wan: Option<(Ipv4Addr, u8, Ipv4Addr)>) -> Option<()> {
+        if let Some((a, len, g)) = wan
+            && (!(1..=31).contains(&len)
+                || !host4(a, len, a)
+                || !host4(a, len, g)
+                || g == a
+                || self
+                    .links()
+                    .iter()
+                    .skip(1)
+                    .filter_map(|p| p.v4)
+                    .any(|(lan, l)| prefix4(lan, a, l.min(len))))
+        {
+            return None;
+        }
+        let new = wan.map(|(a, l, _)| (a, l));
+        let gw = wan.map(|(_, _, g)| g);
+        if self.ports[WAN].v4 != new || self.gw4 != gw {
+            self.ports[WAN].v4 = new;
+            self.gw4 = gw;
+            self.nat.clear();
+            self.ports[WAN].cache.flush(false);
+        }
+        Some(())
+    }
+
+    pub(crate) fn delegate(&mut self, prefix: Option<(Ipv6Addr, u8)>, preferred: u64, valid: u64) {
+        self.preferred = preferred;
+        self.valid = valid;
+        if self.prefix != prefix {
+            self.prefix = prefix;
+            self.fw.clear();
+            for (i, p) in self.ports.iter_mut().skip(1).enumerate() {
+                let addr = prefix.and_then(|(base, len)| {
+                    let mask = u128::MAX.checked_shl(128u32.checked_sub(u32::from(len))?)?;
+                    let a = Ipv6Addr::from_bits((base.to_bits() & mask) | ((i as u128) << 64) | 1);
+                    (prefix6(a, base, len) && routable6(a)).then_some(a)
+                });
+                if let Some(old) = p.global.ready()
+                    && Some(old) != addr
+                {
+                    p.retired = Some((old, self.now.saturating_add(7_200_000)));
+                } else if p.retired.is_some_and(|(old, _)| Some(old) == addr) {
+                    p.retired = None;
+                }
+                p.global.set(addr);
+                p.cache.flush(true);
+                p.announce_at = 0;
+            }
+        }
+    }
+
+    /// Connected prefixes take precedence over the respective WAN default.
+    fn route(&self, dst: IpAddr) -> Option<(usize, IpAddr)> {
+        let mut best = None;
+        for (i, p) in self.links().iter().enumerate() {
+            let len = match dst {
+                IpAddr::V4(a) => {
+                    let Some((own, l)) = p.v4 else { continue };
+                    if !prefix4(a, own, l) {
+                        continue;
+                    }
+                    if !host4(own, l, a) {
+                        return None;
+                    }
+                    l
+                }
+                IpAddr::V6(_) if p.on_link(dst) => 64,
+                _ => continue,
+            };
+            if best.is_none_or(|(l, _)| len > l) {
+                best = Some((len, i));
+            }
+        }
+        if let Some((_, i)) = best {
+            return Some((i, dst));
+        }
+        let via = match dst {
+            IpAddr::V4(_) => IpAddr::V4(self.gw4?),
+            IpAddr::V6(_) => IpAddr::V6(self.gw6?),
+        };
+        Some((WAN, via))
+    }
+}
+
+pub(crate) struct Poll<'a, const N: usize, D> {
+    pub r: &'a mut RouterEngine<N>,
+    io: &'a mut [D],
+}
+
+impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
+    pub(crate) fn dropped(&mut self, i: usize) {
+        if let Some(s) = self.r.stats.ports.get_mut(i) {
+            s.drops = s.drops.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn send(&mut self, i: usize, dest: Mac, mut pkt: PacketBuf) -> Option<()> {
+        let kind = word(pkt.bytes(), 12)?;
+        let port = self.r.port(i)?;
+        if !port.up || pkt.bytes().len() > usize::from(port.mtu).saturating_add(14) {
+            return None;
+        }
+        ethernet(&mut pkt, port.mac, dest, kind)?;
+        let stats = self.r.stats.ports.get_mut(i)?;
+        if self.io.get_mut(i)?.try_tx(pkt).is_ok() {
+            stats.tx = stats.tx.saturating_add(1);
+        } else {
+            stats.drops = stats.drops.saturating_add(1);
+            return None;
+        }
+        Some(())
+    }
+
+    fn receive(&mut self, i: usize, mut pkt: PacketBuf) -> Option<()> {
+        let bytes = pkt.bytes();
+        let dst: Mac = read(bytes, 0)?;
+        let src: Mac = read(bytes, 6)?;
+        let ether = word(bytes, 12)?;
+        let port = self.r.port(i)?;
+        if !port.up || !unicast_mac(src) || self.r.links().iter().any(|p| p.mac == src) {
+            return None;
+        }
+        let b = bytes.get(14..)?;
+        if ether == ARP && (dst == port.mac || dst == BROADCAST) {
+            return self.arp(i, src, b);
+        }
+        let ip = Ip::parse(ether, b)?;
+        if let IpAddr::V6(a) = ip.dst
+            && a.is_multicast()
+        {
+            if dst != multicast_mac(a) {
+                return None;
+            }
+        } else if dst != port.mac && !(dst == BROADCAST && ether == V4 && ip.proto == UDP) {
+            return None;
+        }
+        if !matches!(
+            (ether, ip.proto),
+            (V4, TCP | UDP | ICMP) | (V6, TCP | UDP | ICMP6)
+        ) {
+            return None;
+        }
+        let local = self.r.owns(ip.dst);
+        if local && ip.proto == TCP && !(ether == V4 && i == WAN && port.owns(ip.dst)) {
+            return self.drop_tcp();
+        }
+        let Some(seg) = ip.segment(b) else {
+            return if local && ip.proto == TCP {
+                self.drop_tcp()
+            } else {
+                None
+            };
+        };
+        let data = b.get(ip.header..ip.len)?;
+        if ether == V4
+            && ip.proto == UDP
+            && ((i == WAN && (seg.src, seg.dst) == (67, 68))
+                || (i != WAN && (seg.src, seg.dst) == (68, 67)))
+        {
+            return self.dhcp4(i, src, ip, data.get(8..)?);
+        }
+        if dst == BROADCAST || self.r.owns(ip.src) {
+            return None;
+        }
+        if ip.proto == ICMP6 && (133..=136).contains(&seg.flags) {
+            return self.ndp(i, src, ip, data);
+        }
+        if i == WAN
+            && ip.proto == UDP
+            && (seg.src, seg.dst) == (547, 546)
+            && ip.src.is_ipv6()
+            && port.owns(ip.dst)
+        {
+            return self.dhcp6(ip, data.get(8..)?);
+        }
+        let valid = match ip.src {
+            IpAddr::V4(a) => unicast4(a),
+            IpAddr::V6(a) => routable6(a) || (local && a.is_unicast_link_local()),
+        };
+        if !valid
+            || (i != WAN && !port.on_link(ip.src))
+            || (i == WAN
+                && self.r.lan_host(ip.src)
+                && !matches!(ip.src, IpAddr::V6(a) if a.is_unicast_link_local()))
+        {
+            return if local && ip.proto == TCP {
+                self.drop_tcp()
+            } else {
+                None
+            };
+        }
+        if ip.proto == ICMP
+            && matches!(seg.flags, 3 | 11 | 12)
+            && ((i == WAN && port.owns(ip.dst))
+                || (i != WAN && !local && self.r.route(ip.dst)?.0 == WAN))
+        {
+            pkt.truncate(ip.len.checked_add(14)?);
+            return self.related4(i, ip, pkt);
+        }
+        let mut inbound = None;
+        if ether == V4 && i == WAN && port.owns(ip.dst) {
+            inbound = self.incoming4(ip, seg);
+        }
+        if local && inbound.is_none() {
+            return self.local(i, src, ip, seg, data);
+        }
+        pkt.truncate(ip.len.checked_add(14)?);
+        self.forward(i, src, ip, seg, inbound, pkt)
+    }
+
+    fn drop_tcp(&mut self) -> Option<()> {
+        self.r.stats.local_tcp_dropped = self.r.stats.local_tcp_dropped.saturating_add(1);
+        None
+    }
+
+    fn local(&mut self, i: usize, mac: Mac, ip: Ip, seg: Segment, data: &[u8]) -> Option<()> {
+        match (ip.proto, seg.flags) {
+            (TCP, _) => self.drop_tcp(),
+            (ICMP, 8) | (ICMP6, 128) if self.r.port(i)?.owns(ip.dst) => {
+                let mut reply = frame(ip.dst, ip.src, ip.proto, 64, data)?;
+                let body = reply
+                    .bytes_mut()
+                    .get_mut(14usize.checked_add(ip.header)?..)?;
+                let new = if ip.proto == ICMP { 0 } else { 129 };
+                let c = replace(word(body, 2)?, word(body, 0)?, u16::from(new) << 8);
+                set16(body, 2, c)?;
+                put(body, 0, &[new])?;
+                self.send(i, mac, reply)
+            }
+            (UDP, _) if i != WAN && seg.dst == MANAGEMENT_PORT && self.r.port(i)?.owns(ip.dst) => {
+                let mut out = [0; 1232];
+                let len = self.r.management(data.get(8..)?, &mut out)?;
+                let reply = udp(ip.dst, ip.src, seg.dst, seg.src, out.get(..len)?)?;
+                self.send(i, mac, reply)
+            }
+            _ => None,
+        }
+    }
+
+    fn incoming4(&self, ip: Ip, seg: Segment) -> Option<Key> {
+        if ip.proto == ICMP && seg.flags != 0 {
+            return None;
+        }
+        self.mapping4(Key::new(ip, seg, false))
+    }
+
+    fn mapping4(&self, mut key: Key) -> Option<Key> {
+        if let Some(k) = self.r.nat.reverse(key, self.r.now) {
+            return Some(k);
+        }
+        let rule = self
+            .r
+            .rules
+            .iter()
+            .flatten()
+            .find(|r| r.lan.is_ipv4() && r.proto == key.proto && r.public == key.port)?;
+        key.lan = rule.lan;
+        key.port = rule.port;
+        Some(key)
+    }
+
+    // RFC 5508: a valid ICMP error relates to an existing flow. Never install
+    // or refresh state on the strength of a quoted packet.
+    fn related4(&mut self, i: usize, ip: Ip, mut pkt: PacketBuf) -> Option<()> {
+        let wan = self.r.port(WAN)?.v4?.0;
+        let (IpAddr::V4(src), IpAddr::V4(dst)) = (ip.src, ip.dst) else {
+            return None;
+        };
+        if ip.hops <= 1 || src.is_link_local() || dst.is_link_local() || !unicast4(dst) {
+            return None;
+        }
+        let b = pkt.bytes_mut().get_mut(14..)?;
+        let (h, icmp) = b.split_at_mut_checked(20)?;
+        let quoted = icmp.get_mut(8..)?;
+        let (inner, seg) = Ip::quoted4(quoted)?;
+        let inbound = i == WAN;
+        if inner.src != ip.dst || (inner.proto == ICMP && seg.flags != if inbound { 8 } else { 0 })
+        {
+            return None;
+        }
+        let key = Key::new(inner, seg, inbound);
+        let (new_ip, new_port, to) = if inbound {
+            let lan = self.mapping4(key)?;
+            if self.r.nat.public(lan, self.r.now)? != key.port {
+                return None;
+            }
+            let IpAddr::V4(addr) = lan.lan else {
+                return None;
+            };
+            (addr, lan.port, lan.lan)
+        } else {
+            if inner.dst != ip.src {
+                return None;
+            }
+            (wan, self.r.nat.public(key, self.r.now)?, ip.dst)
+        };
+        let (out, next) = self.r.route(to)?;
+        if (out == WAN) == inbound || ip.len > usize::from(self.r.port(out)?.mtu) {
+            return None;
+        }
+        let len = inner.len.min(quoted.len());
+        translate(
+            quoted.get_mut(..len)?,
+            inner.proto,
+            inbound,
+            new_ip,
+            new_port,
+        )?;
+        set16(icmp, 2, 0)?;
+        let c = checksum(icmp);
+        set16(icmp, 2, c)?;
+        put(h, if inbound { 16 } else { 12 }, &new_ip.octets())?;
+        set16(h, 10, 0)?;
+        let c = checksum(h);
+        set16(h, 10, c)?;
+        decrement(ip, h)?;
+        self.resolve(out, next, pkt)
+    }
+
+    fn forward(
+        &mut self,
+        i: usize,
+        mac: Mac,
+        ip: Ip,
+        seg: Segment,
+        inbound: Option<Key>,
+        mut pkt: PacketBuf,
+    ) -> Option<()> {
+        let dst = inbound.map_or(ip.dst, |k| k.lan);
+        match (ip.src, dst) {
+            (IpAddr::V4(s), IpAddr::V4(d))
+                if unicast4(d)
+                    && !d.is_link_local()
+                    && !s.is_link_local()
+                    && (i != WAN || inbound.is_some()) => {}
+            (IpAddr::V6(s), IpAddr::V6(d)) if routable6(s) && routable6(d) => {}
+            _ => return None,
+        }
+        let (out, next) = self.r.route(dst)?;
+        if out == i {
+            return None;
+        }
+        let egress = self.r.port(out)?;
+        if !egress.up {
+            return None;
+        }
+        let mtu = egress.mtu;
+        let b = pkt.bytes_mut().get_mut(14..)?;
+        let error = ip.hops <= 1 || ip.len > usize::from(mtu);
+        if ip.src.is_ipv6() && (i == WAN || (out == WAN && !error)) {
+            self.allow6(i, ip, seg, b, !error)?;
+        }
+        if error {
+            return self.error(i, mac, ip, b, mtu);
+        }
+        if let Some(key) = inbound {
+            let IpAddr::V4(addr) = key.lan else {
+                return None;
+            };
+            // A dynamic key was already proven live by reverse(). Only a rule
+            // can create new state here, after route, TTL and MTU validation.
+            let public = if ip.proto == ICMP { seg.src } else { seg.dst };
+            let rule = (public < FIRST_DYNAMIC).then_some(public);
+            self.r.nat.admit(key, self.r.now, seg.flags, false, rule)?;
+            translate(b, ip.proto, false, addr, key.port)?;
+        } else if out == WAN && ip.src.is_ipv4() {
+            if ip.proto == ICMP && seg.flags != 8 {
+                return None;
+            }
+            let (addr, _) = self.r.port(WAN)?.v4?;
+            let key = Key::new(ip, seg, true);
+            let port = self
+                .r
+                .nat
+                .admit(key, self.r.now, seg.flags, true, Some(0))?;
+            translate(b, ip.proto, true, addr, port)?;
+        }
+        decrement(ip, b)?;
+        self.resolve(out, next, pkt)
+    }
+
+    fn allow6(&mut self, i: usize, ip: Ip, seg: Segment, b: &[u8], commit: bool) -> Option<()> {
+        let outbound = i != WAN;
+        if ip.proto == ICMP6 {
+            let data = b.get(ip.header..ip.len)?;
+            if (1..=4).contains(&seg.flags) {
+                let quoted = data.get(8..)?;
+                let header = quoted.first_chunk::<40>()?;
+                let proto = header[6];
+                if header[0] >> 4 != 6
+                    || word(header, 4)? < 8
+                    || !matches!(proto, TCP | UDP | ICMP6)
+                {
+                    return None;
+                }
+                let inner = Ip {
+                    src: ip6(header, 8)?.into(),
+                    dst: ip6(header, 24)?.into(),
+                    proto,
+                    hops: header[7],
+                    header: 40,
+                    len: quoted.len(),
+                };
+                if inner.src != ip.dst {
+                    return None;
+                }
+                let s = Segment::parse(proto, quoted.get(40..)?, true)?;
+                if proto == ICMP6 && s.flags != if outbound { 129 } else { 128 } {
+                    return None;
+                }
+                let key = Key::new(inner, s, !outbound);
+                return self.r.fw.contains(key, self.r.now).then_some(());
+            }
+            if data.get(1) != Some(&0) || seg.flags != if outbound { 128 } else { 129 } {
+                return None;
+            }
+        }
+        let key = Key::new(ip, seg, outbound);
+        let allowed = outbound
+            || self
+                .r
+                .rules
+                .iter()
+                .flatten()
+                .any(|r| r.lan == key.lan && r.port == key.port && r.proto == key.proto);
+        if !commit {
+            return (allowed || self.r.fw.contains(key, self.r.now)).then_some(());
+        }
+        self.r
+            .fw
+            .admit(key, self.r.now, seg.flags, outbound, allowed.then_some(0))?;
+        Some(())
+    }
+
+    fn error(&mut self, i: usize, mac: Mac, ip: Ip, b: &[u8], mtu: u16) -> Option<()> {
+        if self.r.errors_left == 0
+            || (ip.proto == ICMP6 && *b.get(40)? < 128)
+            || (ip.proto == ICMP && !matches!(b.get(20)?, 0 | 8))
+        {
+            return None;
+        }
+        self.r.errors_left = self.r.errors_left.saturating_sub(1);
+        let p = self.r.port(i)?;
+        let mut body = [0u8; 1240];
+        let ttl = ip.hops <= 1;
+        let (src, proto, max) = if ip.src.is_ipv4() {
+            if ttl {
+                body[0] = 11;
+            } else {
+                body[0] = 3;
+                body[1] = 4;
+                set16(&mut body, 6, mtu)?;
+            }
+            (IpAddr::V4(p.v4?.0), ICMP, 28)
+        } else {
+            body[0] = if ttl { 3 } else { 2 };
+            if !ttl {
+                set32(&mut body, 4, u32::from(mtu))?;
+            }
+            (
+                IpAddr::V6(p.global.ready().or(p.link.ready())?),
+                ICMP6,
+                1232,
+            )
+        };
+        let len = b.len().min(max);
+        put(&mut body, 8, b.get(..len)?)?;
+        let reply = frame(src, ip.src, proto, 64, body.get(..len.checked_add(8)?)?)?;
+        self.send(i, mac, reply)
+    }
+}

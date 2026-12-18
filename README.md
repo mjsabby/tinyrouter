@@ -1,0 +1,195 @@
+# tinyrouter
+
+This is an x86-64 UEFI application, not a Linux program. It enumerates NICs,
+exits Boot Services, and polls a single RX/TX queue per NIC on one CPU. There
+is no kernel, allocator, interrupt handler, USB stack, local TCP endpoint, DNS
+resolver, or NAT66. The firmware uses only Rust `core`, compiler support and
+the local `boot`, `hal`, `drivers` and `router` crates. Cargo is offline by
+default. No downloaded drivers, firmware blobs, build scripts or registry
+crates are linked.
+
+**Deployment status:** QEMU's `e1000` (82540EM, `8086:100e`) and `e1000e`
+(82574L, `8086:10d3`) are exercised under OVMF using legacy descriptors. The
+physical Realtek and Intel paths need qualification on each board and NIC
+revision. Do not put this image on a critical link before that qualification
+and independent review of the management cryptography and hardware boundary.
+
+## Build
+
+Use a trusted Rust 1.100.1 toolchain with `x86_64-unknown-uefi` installed.
+The workspace pins that version, edition 2024, Clippy and rustfmt. Rustup
+may provision missing toolchain components even when Cargo is offline.
+The image builder and tests target Linux hosts.
+
+```sh
+cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p boot --target x86_64-unknown-uefi --release -- -D warnings
+cargo fmt --all --check
+cargo tree --locked -p boot --target x86_64-unknown-uefi
+cargo xtask image
+```
+
+`cargo efi` builds only `target/x86_64-unknown-uefi/release/boot.efi`.
+`cargo xtask image` also writes `target/EFI/BOOT/BOOTX64.EFI` and
+`target/tinyrouter.img`, a 66 MiB GPT disk with a 64 MiB FAT32 EFI system
+partition. Primary and backup GPTs are at the ends of the image. If copying
+to a larger disk, relocate the backup GPT to the end of that medium or
+install the EFI file into an existing ESP instead. This default image has
+**network management disabled**.
+The FAT writer requires neither root nor external disk tools.
+
+For a configured appliance:
+
+```sh
+cargo xtask config config
+# Edit config/router.conf. Keep config/ private.
+cargo xtask image --config config
+cargo build --locked --release -p mgmt-cli
+```
+
+`config` creates a new 0700 directory and 32 random bytes in `mgmt.key`
+(0600, binary, not hex). It refuses to overwrite an existing directory.
+Configured outputs go under `config/build/` instead of `target/`.
+**The disk image, EFI binary and compiler intermediates contain the PSK.**
+Protect all of them, use a different key per appliance, and never commit or
+publish them. The image is unsigned; sign the EFI application with your own
+trusted tooling and policy if using Secure Boot. Verify the final image and
+the boot medium independently.
+
+## Interfaces and policy
+
+The first supported function in PCI scan order is WAN. The next one to
+three are routed, trusted LANs (not bridged or isolated from one another).
+Match COM1's BDF and MAC output to labels **before connecting an uplink**.
+Set `ports` to the exact ordered list of NIC MACs before deployment. A
+missing, added or reordered port then stops startup. Without `ports`, the
+scan order alone determines the roles and a hardware change may reverse them.
+The first LAN defaults to `192.168.100.1/24`; subsequent LANs increment
+the subnet. Each serves `.100` through `.199` excluding its own address.
+`router.conf` accepts one `key=value` per line and `#` comment lines:
+
+```ini
+ports=52:54:00:00:00:01,52:54:00:00:00:02
+lan=192.168.100.1
+dns=1.1.1.1,9.9.9.9
+dns6=2606:4700:4700::1111
+dhcp4=true
+dhcp6=true
+ia_na=false
+# Optional static fallbacks; replace the documentation networks.
+# wan=192.0.2.2/24,192.0.2.1
+# wan6=2001:db8:1::2,fe80::1
+# prefix=2001:db8:2::/56
+```
+
+WAN uses DHCPv4, IPv6 router discovery/SLAAC and DHCPv6 prefix delegation;
+`ia_na` additionally requests a WAN address. The WAN IPv6 link is a /64.
+Set `dhcp4` or `dhcp6` false to suppress that DHCP client. LANs use successive
+/64s of the delegation with router host ID 1; a /64 provides just one LAN.
+The upstream router must route the delegated or static prefix here.
+
+Only basic untagged Ethernet, ARP, IPv4/IPv6, ICMP, TCP, UDP and the
+documented control protocols are supported. IPv4 options, IPv4 fragments
+and IPv6 extension headers (including fragments) are not forwarded. The
+router does not reassemble or fragment packets. MTU is 1500. Local TCP is
+silent; translated return traffic and explicit forwards go to LAN hosts,
+never to a local TCP stack. NAT44 gives a LAN socket one public port across
+peers but restricts replies to active remote endpoints. Both families
+deny new WAN flows by default and check quoted flows in related ICMP
+errors, including path MTU reports. Each family has 16,384 state slots
+with bounded probing; new inbound flows can use at most a quarter, and
+unanswered inbound flows expire after 10 seconds. Saturation drops new traffic.
+Queues, neighbor caches, unresolved packets and DHCP pools are also bounded.
+
+## Management
+
+COM1 uses 115200 8N1. Commands are `if`, `stats`, `routes`, `arp`, `ndp`,
+`rules` and `reboot`. Neighbor and rule output accept a row offset. The console
+is physically trusted. There is no password prompt or serial rule editor.
+
+For UDP/51800 on a LAN address:
+
+```sh
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 PING
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 STATS
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 SHOW_TABLES ndp 0
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 ADD_PORT_FWD TCP 443 192.168.100.25 8443
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 DEL_PORT_FWD TCP 443 192.168.100.25 8443
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 ADD_PORT_FWD TCP 443 2001:db8:2::25 443
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 SHOW_TABLES rules
+```
+
+The address can also be IPv6 (e.g. `fe80::1%eth0` with the appropriate
+address and Linux scope). `SHOW_TABLES` accepts `arp`, `ndp`, `routes`,
+`flows` or `rules`. Advance by 10 for the next neighbor or rule page.
+`REBOOT` resets the appliance. Rules are volatile.
+Use `TCP` or `UDP`, the external port, LAN host and LAN port. IPv4 reserves
+ports 49152-65535 for translations; IPv6 requires identical port numbers
+and installs an allow rule without translation.
+
+Commands use version 1, a little-endian 64-bit nonce, ciphertext and a
+16-byte RFC 8439 Poly1305 tag. The first nine bytes are authenticated data.
+ChaCha20's 96-bit nonce prefixes the wire nonce with the LE32 direction
+(request 0, response 1). Commands must use an issued nonce strictly above
+the last accepted one. The upper 32 bits are a UEFI NVRAM boot counter;
+the controller increments and verifies it before exiting Boot Services.
+
+The CLI first reserves a nonce using a separate authenticated HELLO
+(version 2). This carries only public metadata, never a command. The
+client sends the reserved all-ones nonce and a fresh 16-byte challenge
+authenticated under `HChaCha20(PSK, challenge)` with domain 2. The router
+returns an issued nonce and its 16-byte boot salt, authenticated together
+with the client challenge under `HChaCha20(PSK, boot_salt)` with domain 3.
+Both tags use empty plaintext. The latter key also protects version 1
+traffic. A fresh boot salt prevents reuse even if NVRAM is cleared. No
+counter file or manual epoch entry is needed. Serialize commands; a newer
+command arriving first invalidates older outstanding nonces. Never resume
+an appliance from a memory snapshot; that can roll back both salt and
+counter. This is a project-specific protocol, not an audited standard.
+
+## Verification and hardware bring-up
+
+`cargo xtask test-qemu` runs the full suite with two `e1000` NICs and then
+two `e1000e` NICs. Use `cargo xtask test-qemu --nic e1000e` or `--nic e1000`
+to select one model. The host needs Python 3's standard library,
+`qemu-system-x86_64` with the Intel IOMMU model, and a matched pair of OVMF
+code/variables files. Set `QEMU`, `QEMU_DATA`, `OVMF_CODE` and `OVMF_VARS` to
+override host paths. It uses TCG, two private
+socket pairs and simulated Ethernet peers, not TAP, host routing, root or
+the Internet. It boots the generated FAT image, checks ping, UDP peer filtering and HTTP
+over both families, checks TCP silence, exercises COM1 and the real UDP
+CLI, then boots again with legacy PCI and the same NVRAM to check replay rejection.
+`cargo xtask test-qemu --features bringup-diag` also checks serial traces.
+
+1. Use a spare isolated machine with x86-64 UEFI, stable TSC, COM1 and
+   two supported NICs. Confirm identity-mapped coherent DMA below 4 GiB,
+   firmware UC mappings for PCI MMIO and no active remapping of DMA
+   addresses. The HAL retains UEFI page tables, not UEFI services. It stops
+   on active DMA remapping detected via DMAR/IVRS rather than disabling
+   protection. There is no IOMMU isolation. Configured images require
+   writable UEFI variables and EFI RNG or RDSEED/RDRAND.
+2. Build `cargo xtask image --config config --features bringup-diag`.
+   Boot the raw image on disposable media with the production WAN
+   disconnected. Check the watchdog/UEFI banner, TSC rate, exit success,
+   PCI IDs, BARs, MACs, link state and `router ready`. Realtek MAC revision
+   IDs select the PHY transport and queue settings. Unknown and DASH-managed
+   DP/EP revisions are refused. No vendor PHY patches are loaded.
+3. Validate each NIC revision separately: negotiate all required speeds,
+   bring links down and up, check multicast NS/NA, router discovery,
+   duplicate addresses, DHCP renewal/rebind/expiry and upstream prefix
+   routing. Compare both ports' raw RX headers with an independent capture.
+4. Exercise IPv4 NAT and native IPv6 in both directions. Check unsolicited
+   WAN drops, local TCP silence, TTL/hop-limit errors, path MTU, ring wrap,
+   table saturation, sustained bidirectional load, idle wake-up and reset.
+   Check ASPM and EEE remain disabled on I225/I226.
+5. Verify encrypted management only on LAN, replay rejection after a
+   power cycle, console fallback and a recovery procedure. Remove
+   `bringup-diag` before deployment: synchronous UART tracing exposes
+   header bytes and reduces throughput.
+
+Register references: Linux 7.3.8 `drivers/net/ethernet/realtek/r8169_main.c`
+and `intel/igc/{igc_regs.h,igc_base.h,igc_defines.h,igc_main.c,igc_i225.c}`,
+plus Intel's [public igc base definitions](https://github.com/DPDK/dpdk/blob/v23.11/drivers/net/igc/base/igc_regs.h).
+[Intel restricts datasheet 596659](https://community.intel.com/t/i225-i226-datasheet-and-reference/136915);
+the direct datasheet comparison and real-card qualification remain open.
