@@ -2,18 +2,25 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::crypto::Rng;
 use crate::dhcp::{Clients, Pool};
-use crate::flow::{FIRST_DYNAMIC, Key, MAX_FLOWS, MAX_RULES, Rule, Table};
+use crate::flow::{Inbound, Key, MAX_FLOWS, MAX_RULES, Rule, Table};
 use crate::neighbor::{Address, Cache, link_local, multicast_mac};
 use crate::packet::*;
 use crate::{Config, MANAGEMENT_PORT, MAX_PORTS, NicDriver};
 
 pub(crate) const WAN: usize = 0;
+const RX_BURST: usize = 32;
 
 #[derive(Clone, Copy, Default)]
 pub struct PortStats {
     pub rx: u64,
     pub tx: u64,
     pub drops: u64,
+    pub rx_bursts: u64,
+    pub rx_full: u64,
+    pub rx_db: u64,
+    pub tx_db: u64,
+    pub tx_low: u64,
+    pub tx_drops: u64,
 }
 
 pub struct Stats {
@@ -137,6 +144,12 @@ impl<const N: usize> RouterEngine<N> {
                     rx: 0,
                     tx: 0,
                     drops: 0,
+                    rx_bursts: 0,
+                    rx_full: 0,
+                    rx_db: 0,
+                    tx_db: 0,
+                    tx_low: 0,
+                    tx_drops: 0,
                 }; MAX_PORTS],
                 local_tcp_dropped: 0,
             },
@@ -236,6 +249,17 @@ impl<const N: usize> RouterEngine<N> {
     }
 
     pub fn poll_step<D: NicDriver>(&mut self, nics: &mut [D], now: u64) {
+        let mut pkt = PacketBuf::EMPTY;
+        self.poll_with_buffer(nics, now, &mut pkt);
+    }
+
+    /// Keep one scratch frame across polls, including empty polls.
+    pub fn poll_with_buffer<D: NicDriver>(
+        &mut self,
+        nics: &mut [D],
+        now: u64,
+        pkt: &mut PacketBuf,
+    ) {
         if self.count == 0 || self.count != nics.len() || self.reboot {
             return;
         }
@@ -267,15 +291,21 @@ impl<const N: usize> RouterEngine<N> {
             p.dhcp_tick();
             p.neighbor_tick();
         }
-        for i in 0..p.r.count {
-            for _ in 0..16 {
-                let Some(pkt) = p.io.get_mut(i).and_then(NicDriver::try_rx) else {
+        'ports: for i in 0..p.r.count {
+            for index in 0..RX_BURST {
+                let Some(()) = p.io.get_mut(i).and_then(|nic| nic.try_rx_into(pkt)) else {
                     break;
                 };
                 let Some(stats) = p.r.stats.ports.get_mut(i) else {
                     break;
                 };
                 stats.rx = stats.rx.saturating_add(1);
+                if index == 0 {
+                    stats.rx_bursts = stats.rx_bursts.saturating_add(1);
+                }
+                if index == RX_BURST - 1 {
+                    stats.rx_full = stats.rx_full.saturating_add(1);
+                }
                 let before = stats.drops;
                 if p.receive(i, pkt).is_none()
                     && p.r.stats.ports.get(i).is_some_and(|s| s.drops == before)
@@ -283,7 +313,21 @@ impl<const N: usize> RouterEngine<N> {
                     p.dropped(i);
                 }
                 if p.r.reboot {
-                    return;
+                    break 'ports;
+                }
+            }
+        }
+        // A timer, a rejected descriptor, or the reboot reply can also leave
+        // work to publish without another successful receive.
+        for (nic, stats) in p.io.iter_mut().zip(&mut p.r.stats.ports) {
+            let published = nic.flush();
+            if published.rx {
+                stats.rx_db = stats.rx_db.saturating_add(1);
+            }
+            if published.tx {
+                stats.tx_db = stats.tx_db.saturating_add(1);
+                if published.tx_low {
+                    stats.tx_low = stats.tx_low.saturating_add(1);
                 }
             }
         }
@@ -454,24 +498,25 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         }
     }
 
-    pub(crate) fn send(&mut self, i: usize, dest: Mac, mut pkt: PacketBuf) -> Option<()> {
+    pub(crate) fn send(&mut self, i: usize, dest: Mac, pkt: &mut PacketBuf) -> Option<()> {
         let kind = word(pkt.bytes(), 12)?;
         let port = self.r.port(i)?;
         if !port.up || pkt.bytes().len() > usize::from(port.mtu).saturating_add(14) {
             return None;
         }
-        ethernet(&mut pkt, port.mac, dest, kind)?;
+        ethernet(pkt, port.mac, dest, kind)?;
         let stats = self.r.stats.ports.get_mut(i)?;
-        if self.io.get_mut(i)?.try_tx(pkt).is_ok() {
+        if self.io.get_mut(i)?.enqueue_tx(pkt) {
             stats.tx = stats.tx.saturating_add(1);
         } else {
+            stats.tx_drops = stats.tx_drops.saturating_add(1);
             stats.drops = stats.drops.saturating_add(1);
             return None;
         }
         Some(())
     }
 
-    fn receive(&mut self, i: usize, mut pkt: PacketBuf) -> Option<()> {
+    fn receive(&mut self, i: usize, pkt: &mut PacketBuf) -> Option<()> {
         let bytes = pkt.bytes();
         let dst: Mac = read(bytes, 0)?;
         let src: Mac = read(bytes, 6)?;
@@ -586,43 +631,30 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                     c = 0xffff;
                 }
                 set16(body, 2, c)?;
-                self.send(i, mac, reply)
+                self.send(i, mac, &mut reply)
             }
             (UDP, _) if i != WAN && seg.dst == MANAGEMENT_PORT && self.r.port(i)?.owns(ip.dst) => {
                 let mut out = [0; 1232];
                 let len = self.r.management(data.get(8..)?, &mut out)?;
-                let reply = udp(ip.dst, ip.src, seg.dst, seg.src, out.get(..len)?)?;
-                self.send(i, mac, reply)
+                let mut reply = udp(ip.dst, ip.src, seg.dst, seg.src, out.get(..len)?)?;
+                self.send(i, mac, &mut reply)
             }
             _ => None,
         }
     }
 
-    fn incoming4(&self, ip: Ip, seg: Segment) -> Option<Key> {
+    fn incoming4(&self, ip: Ip, seg: Segment) -> Option<Inbound> {
         if ip.proto == ICMP && seg.flags != 0 {
             return None;
         }
-        self.mapping4(Key::new(ip, seg, false))
-    }
-
-    fn mapping4(&self, mut key: Key) -> Option<Key> {
-        if let Some(k) = self.r.nat.reverse(key, self.r.now) {
-            return Some(k);
-        }
-        let rule = self
-            .r
-            .rules
-            .iter()
-            .flatten()
-            .find(|r| r.lan.is_ipv4() && r.proto == key.proto && r.public == key.port)?;
-        key.lan = rule.lan;
-        key.port = rule.port;
-        Some(key)
+        self.r
+            .nat
+            .reverse(Key::new(ip, seg, false), self.r.now, &self.r.rules)
     }
 
     // RFC 5508: a valid ICMP error relates to an existing flow. Never install
     // or refresh state on the strength of a quoted packet.
-    fn related4(&mut self, i: usize, ip: Ip, mut pkt: PacketBuf) -> Option<()> {
+    fn related4(&mut self, i: usize, ip: Ip, pkt: &mut PacketBuf) -> Option<()> {
         let wan = self.r.port(WAN)?.v4?.0;
         let (IpAddr::V4(src), IpAddr::V4(dst)) = (ip.src, ip.dst) else {
             return None;
@@ -641,10 +673,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         }
         let key = Key::new(inner, seg, inbound);
         let (new_ip, new_port, to) = if inbound {
-            let lan = self.mapping4(key)?;
-            if self.r.nat.public(lan, self.r.now)? != key.port {
-                return None;
-            }
+            let lan = self.r.nat.related(key, self.r.now, &self.r.rules)?;
             let IpAddr::V4(addr) = lan.lan else {
                 return None;
             };
@@ -684,10 +713,10 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         mac: Mac,
         ip: Ip,
         seg: Segment,
-        inbound: Option<Key>,
-        mut pkt: PacketBuf,
+        inbound: Option<Inbound>,
+        pkt: &mut PacketBuf,
     ) -> Option<()> {
-        let dst = inbound.map_or(ip.dst, |k| k.lan);
+        let dst = inbound.as_ref().map_or(ip.dst, |target| target.key.lan);
         match (ip.src, dst) {
             (IpAddr::V4(s), IpAddr::V4(d))
                 if unicast4(d)
@@ -714,16 +743,13 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         if error {
             return self.error(i, mac, ip, b, mtu);
         }
-        if let Some(key) = inbound {
-            let IpAddr::V4(addr) = key.lan else {
+        if let Some(target) = inbound {
+            let IpAddr::V4(addr) = target.key.lan else {
                 return None;
             };
-            // A dynamic key was already proven live by reverse(). Only a rule
-            // can create new state here, after route, TTL and MTU validation.
-            let public = if ip.proto == ICMP { seg.src } else { seg.dst };
-            let rule = (public < FIRST_DYNAMIC).then_some(public);
-            self.r.nat.admit(key, self.r.now, seg, false, rule)?;
-            translate(b, ip.proto, false, addr, key.port)?;
+            let port = target.key.port;
+            self.r.nat.admit_inbound(target, self.r.now, seg)?;
+            translate(b, ip.proto, false, addr, port)?;
         } else if out == WAN && ip.src.is_ipv4() {
             if ip.proto == ICMP && seg.flags != 8 {
                 return None;
@@ -824,7 +850,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         };
         let len = b.len().min(max);
         put(&mut body, 8, b.get(..len)?)?;
-        let reply = frame(src, ip.src, proto, 64, body.get(..len.checked_add(8)?)?)?;
-        self.send(i, mac, reply)
+        let mut reply = frame(src, ip.src, proto, 64, body.get(..len.checked_add(8)?)?)?;
+        self.send(i, mac, &mut reply)
     }
 }

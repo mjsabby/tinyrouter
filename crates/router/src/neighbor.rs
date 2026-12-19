@@ -105,6 +105,8 @@ pub(crate) struct Entry {
 pub(crate) struct Cache {
     pub entries: [Option<Entry>; CAPACITY],
     pending: [Option<(IpAddr, PacketBuf)>; 4],
+    // Last successful slot by address family and low byte, never a cached MAC.
+    hints: [[u8; 256]; 2],
 }
 
 impl Cache {
@@ -112,6 +114,7 @@ impl Cache {
         Self {
             entries: [None; CAPACITY],
             pending: [const { None }; 4],
+            hints: [[0; 256]; 2],
         }
     }
 
@@ -129,7 +132,19 @@ impl Cache {
     }
 
     fn get(&mut self, ip: IpAddr) -> Option<&mut Entry> {
-        self.entries.iter_mut().flatten().find(|e| e.ip == ip)
+        let (family, low) = match ip {
+            IpAddr::V4(a) => (0, a.octets()[3]),
+            IpAddr::V6(a) => (1, a.octets()[15]),
+        };
+        let hint = self.hints.get_mut(family)?.get_mut(usize::from(low))?;
+        let matches = |slot: &Option<Entry>| slot.as_ref().is_some_and(|e| e.ip == ip);
+        let mut i = usize::from(*hint);
+        // Collisions, flushes and slot reuse only cost a bounded scan.
+        if !self.entries.get(i).is_some_and(matches) {
+            i = self.entries.iter().position(matches)?;
+            *hint = i as u8;
+        }
+        self.entries.get_mut(i)?.as_mut()
     }
 
     fn insert(&mut self, entry: Entry) -> Option<()> {
@@ -234,14 +249,14 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         for slot in 0..4 {
             let pkt = self.r.port_mut(i)?.cache.pending.get_mut(slot)?;
             if pkt.as_ref().is_some_and(|(addr, _)| *addr == ip) {
-                let (_, pkt) = pkt.take()?;
-                self.send(i, mac, pkt);
+                let (_, mut pkt) = pkt.take()?;
+                self.send(i, mac, &mut pkt);
             }
         }
         Some(())
     }
 
-    pub(crate) fn resolve(&mut self, i: usize, next: IpAddr, pkt: PacketBuf) -> Option<()> {
+    pub(crate) fn resolve(&mut self, i: usize, next: IpAddr, pkt: &mut PacketBuf) -> Option<()> {
         let now = self.r.now;
         let port = self.r.port_mut(i)?;
         if !port.up {
@@ -286,14 +301,15 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         }
         // A full hold queue loses only this packet, not the resolution query.
         let pending = &mut self.r.port_mut(i)?.cache.pending;
-        *pending.iter_mut().find(|p| p.is_none())? = Some((next, pkt));
+        let slot = pending.iter_mut().find(|p| p.is_none())?;
+        *slot = Some((next, pkt.clone()));
         Some(())
     }
 
     fn query(&mut self, i: usize, next: IpAddr) -> Option<()> {
         let p = self.r.port(i)?;
         match next {
-            IpAddr::V4(a) => self.send(i, BROADCAST, arp_frame(p.mac, p.v4?.0, a, None)?),
+            IpAddr::V4(a) => self.send(i, BROADCAST, &mut arp_frame(p.mac, p.v4?.0, a, None)?),
             IpAddr::V6(a) => self.solicit(i, a, false),
         }
     }
@@ -322,7 +338,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             self.learn(i, src.into(), mac);
         }
         if opcode == 1 {
-            self.send(i, mac, arp_frame(ours, own, src, Some(mac))?)?;
+            self.send(i, mac, &mut arp_frame(ours, own, src, Some(mac))?)?;
         }
         Some(())
     }
@@ -340,8 +356,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             put(&mut data, 26, &p.mac)?;
             (p.link.ready()?, 32)
         };
-        let pkt = frame(src.into(), dst.into(), ICMP6, 255, data.get(..len)?)?;
-        self.send(i, multicast_mac(dst), pkt)
+        let mut pkt = frame(src.into(), dst.into(), ICMP6, 255, data.get(..len)?)?;
+        self.send(i, multicast_mac(dst), &mut pkt)
     }
 
     /// Periodic multicast advertisement, or with `to` a solicited answer.
@@ -353,8 +369,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             b[0] = 133;
             put(&mut b, 8, &[1, 1])?;
             put(&mut b, 10, &p.mac)?;
-            let pkt = frame(src.into(), ROUTERS.into(), ICMP6, 255, &b)?;
-            self.send(i, multicast_mac(ROUTERS), pkt)?;
+            let mut pkt = frame(src.into(), ROUTERS.into(), ICMP6, 255, &b)?;
+            self.send(i, multicast_mac(ROUTERS), &mut pkt)?;
             self.r.port_mut(i)?.announce_at = self.r.now.saturating_add(4000);
         } else {
             let mut b = [0; 120];
@@ -398,8 +414,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 len = len.checked_add(32)?;
             }
             let (dst, mac) = to.unwrap_or((NODES, multicast_mac(NODES)));
-            let pkt = frame(src.into(), dst.into(), ICMP6, 255, b.get(..len)?)?;
-            self.send(i, mac, pkt)?;
+            let mut pkt = frame(src.into(), dst.into(), ICMP6, 255, b.get(..len)?)?;
+            self.send(i, mac, &mut pkt)?;
             if to.is_none() {
                 let now = self.r.now;
                 let p = self.r.port_mut(i)?;
@@ -569,7 +585,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 self.send(
                     i,
                     dest,
-                    frame(target.into(), to.into(), ICMP6, 255, &reply)?,
+                    &mut frame(target.into(), to.into(), ICMP6, 255, &reply)?,
                 )
             }
             _ => None,

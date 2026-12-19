@@ -1,7 +1,7 @@
 //! Intel I225/I226, advanced one-buffer RX and TX data descriptors, queue 0.
-use crate::e1000::{mac, program, rearm};
+use crate::e1000::{mac, program, rearm, recycle};
 use crate::note;
-use crate::ring::{DEPTH, LAST, Rings, next};
+use crate::ring::{DEPTH, LAST, Rings};
 use core::sync::atomic::{Ordering, fence};
 use hal::{
     Instant,
@@ -23,6 +23,8 @@ const SWSM: usize = 0x5b50;
 const SWFW: usize = 0x5b5c;
 const RX: usize = 0xc000;
 const TX: usize = 0xe000;
+pub const RDT: usize = RX + 0x18;
+pub const TDT: usize = TX + 0x18;
 const SRRCTL: usize = RX + 0x0c;
 const RXDCTL: usize = RX + 0x28;
 const TXDCTL: usize = TX + 0x28;
@@ -165,11 +167,11 @@ pub fn init(m: &Mmio, r: &Rings, device: &mut Device) -> Result<Mac, &'static st
         return Err("igc queue enable");
     }
     fence(Ordering::SeqCst);
-    m.write32(RX + 0x18, LAST as u32);
+    m.write32(RDT, LAST as u32);
     Ok(addr)
 }
 
-pub fn receive(m: &Mmio, r: &mut Rings) -> Option<PacketBuf> {
+pub fn receive(r: &mut Rings, pkt: &mut PacketBuf) -> Option<()> {
     let i = r.head;
     let status = r.rx.read(i, 2);
     if status & 1 == 0 {
@@ -177,17 +179,13 @@ pub fn receive(m: &Mmio, r: &mut Rings) -> Option<PacketBuf> {
     }
     fence(Ordering::Acquire);
     let eop = status & 2 != 0;
-    let pkt = if eop && !r.split && status & (1 << 31) == 0 {
-        r.receive((r.rx.read(i, 3) & 0xffff) as usize)
+    let received = if eop && !r.split && status & (1 << 31) == 0 {
+        r.receive((r.rx.read(i, 3) & 0xffff) as usize, pkt)
     } else {
         None
     };
-    r.split = !eop;
-    rearm(r, i);
-    r.head = next(i);
-    fence(Ordering::SeqCst);
-    m.write32(RX + 0x18, i as u32);
-    pkt
+    recycle(r, eop);
+    received
 }
 
 fn data_descriptor(addr: u64, len: u32) -> [u32; 4] {
@@ -195,11 +193,8 @@ fn data_descriptor(addr: u64, len: u32) -> [u32; 4] {
     [addr as u32, (addr >> 32) as u32, command | len, len << 14]
 }
 
-pub fn transmit(m: &Mmio, r: &mut Rings, len: u32) {
+pub fn transmit(r: &Rings, len: u32) {
     r.tx.write(r.tail, data_descriptor(r.tx.buffer(r.tail), len));
-    r.tail = next(r.tail);
-    fence(Ordering::SeqCst);
-    m.write32(TX + 0x18, r.tail as u32);
 }
 
 #[cfg(test)]

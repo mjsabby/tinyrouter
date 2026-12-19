@@ -201,17 +201,17 @@ pub fn init(m: &Mmio, r: &Rings, chip: Chip, device: &mut Device) -> Result<Mac,
     Ok(mac)
 }
 
-pub fn receive(r: &mut Rings) -> Option<PacketBuf> {
+pub fn receive(r: &mut Rings, pkt: &mut PacketBuf) -> Option<()> {
     let i = r.head;
     let status = r.rx.read(i, 0);
     if status & OWN != 0 {
         return None;
     }
     fence(Ordering::Acquire);
-    let pkt = rx_length(status).and_then(|len| r.receive(len));
+    let received = rx_length(status).and_then(|len| r.receive(len, pkt));
     rearm(r, i);
     r.head = next(i);
-    pkt
+    received
 }
 
 pub fn kick(m: &Mmio, chip: Chip) {
@@ -223,11 +223,9 @@ pub fn kick(m: &Mmio, chip: Chip) {
     }
 }
 
-pub fn transmit(m: &Mmio, r: &mut Rings, chip: Chip, len: u32) {
+pub fn transmit(r: &Rings, len: u32) {
     let i = r.tail;
     r.tx.write(i, descriptor(i, r.tx.buffer(i), OWN | FS | LS, len));
-    r.tail = next(i);
-    kick(m, chip);
 }
 
 #[cfg(test)]

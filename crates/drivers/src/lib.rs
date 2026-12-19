@@ -13,7 +13,7 @@ use hal::{
 pub use ring::SLAB_SIZE;
 use ring::{Rings, next};
 pub use router::NicDriver;
-use router::{Mac, PacketBuf};
+use router::{Doorbells, Mac, PacketBuf};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Chip {
@@ -52,6 +52,7 @@ pub struct Nic {
 
 const RETRY_FIRST: u64 = 5000;
 const RETRY_SLOWEST: u64 = 60_000;
+const TX_FREE_THRESHOLD: usize = 32;
 
 /// Something worth knowing during bring-up that does not stop a restart.
 fn note(_message: &str) {
@@ -112,10 +113,36 @@ impl Nic {
         self.rings.tail = 0;
         self.rings.clean = 0;
         self.rings.split = false;
+        self.rings.rx_pending = None;
+        self.rings.tx_pending = false;
         self.stalled = None;
         self.mac = mac;
         self.offline = false;
         Ok(())
+    }
+
+    fn drain_tx(&mut self) {
+        let r = &mut self.rings;
+        let old = r.clean;
+        while r.clean != r.tail {
+            let done = match self.chip {
+                Chip::E1000 | Chip::E1000e | Chip::Igc => r.tx.read(r.clean, 3) & 1 != 0,
+                Chip::Rtl8168 | Chip::Rtl8125 => r.tx.read(r.clean, 0) & realtek::OWN == 0,
+            };
+            if !done {
+                break;
+            }
+            fence(Ordering::Acquire);
+            r.clean = next(r.clean);
+        }
+        if old != r.clean {
+            self.stalled = None;
+            // A Realtek TxPoll can be lost during a burst. Re-kick on
+            // progress, coalescing with any new TX in this poll.
+            if r.clean != r.tail && matches!(self.chip, Chip::Rtl8168 | Chip::Rtl8125) {
+                r.tx_pending = true;
+            }
+        }
     }
 }
 
@@ -160,6 +187,8 @@ impl NicDriver for Nic {
             // with neighbors and address detection once the port is back.
             return false;
         }
+        // Even an isolated packet must be reaped before checking for a stall.
+        self.drain_tx();
         let up = self.link_up();
         if self.rings.clean == self.rings.tail {
             self.stalled = None;
@@ -184,68 +213,97 @@ impl NicDriver for Nic {
     }
 
     fn try_rx(&mut self) -> Option<PacketBuf> {
+        let mut pkt = PacketBuf::EMPTY;
+        let received = self.try_rx_into(&mut pkt);
+        self.flush();
+        received.map(|()| pkt)
+    }
+
+    fn try_rx_into(&mut self, pkt: &mut PacketBuf) -> Option<()> {
         if self.offline {
             return None;
         }
-        let pkt = match self.chip {
-            Chip::E1000 | Chip::E1000e => e1000::receive(&self.regs, &mut self.rings),
-            Chip::Igc => igc::receive(&self.regs, &mut self.rings),
-            Chip::Rtl8168 | Chip::Rtl8125 => realtek::receive(&mut self.rings),
-        };
+        match self.chip {
+            Chip::E1000 | Chip::E1000e => e1000::receive(&mut self.rings, pkt),
+            Chip::Igc => igc::receive(&mut self.rings, pkt),
+            Chip::Rtl8168 | Chip::Rtl8125 => realtek::receive(&mut self.rings, pkt),
+        }?;
         #[cfg(feature = "bringup-diag")]
-        if let Some(frame) = &pkt {
-            hal::serialln!(
-                "rx {:02x?} {} {:02x?}",
-                self.mac,
-                frame.bytes().len(),
-                frame
-                    .bytes()
-                    .get(..frame.bytes().len().min(54))
-                    .unwrap_or_default()
-            );
-        }
-        pkt
+        hal::serialln!(
+            "rx {:02x?} {} {:02x?}",
+            self.mac,
+            pkt.bytes().len(),
+            pkt.bytes()
+                .get(..pkt.bytes().len().min(54))
+                .unwrap_or_default()
+        );
+        Some(())
     }
 
     fn try_tx(&mut self, pkt: PacketBuf) -> Result<(), PacketBuf> {
-        let r = &mut self.rings;
-        if self.offline || next(r.tail) == r.clean || !(14..=1514).contains(&pkt.bytes().len()) {
+        if !self.enqueue_tx(&pkt) {
             return Err(pkt);
         }
-        let len = r.transmit(&pkt);
-        match self.chip {
-            Chip::E1000 | Chip::E1000e => e1000::transmit(&self.regs, r, len),
-            Chip::Igc => igc::transmit(&self.regs, r, len),
-            Chip::Rtl8168 | Chip::Rtl8125 => realtek::transmit(&self.regs, r, self.chip, len),
-        }
+        self.flush();
         Ok(())
     }
 
-    fn reclaim_tx(&mut self) {
-        if self.offline {
-            return;
+    fn enqueue_tx(&mut self, pkt: &PacketBuf) -> bool {
+        if self.offline || !(14..=1514).contains(&pkt.bytes().len()) {
+            return false;
+        }
+        // Multiple input bursts can converge on one output in a single poll.
+        if self.rings.tx_free() == 0 {
+            self.drain_tx();
+            if self.rings.tx_free() == 0 {
+                return false;
+            }
         }
         let r = &mut self.rings;
-        let old = r.clean;
-        while r.clean != r.tail {
-            let done = match self.chip {
-                Chip::E1000 | Chip::E1000e | Chip::Igc => r.tx.read(r.clean, 3) & 1 != 0,
-                Chip::Rtl8168 | Chip::Rtl8125 => r.tx.read(r.clean, 0) & realtek::OWN == 0,
-            };
-            if !done {
-                break;
+        let len = r.transmit(pkt);
+        match self.chip {
+            Chip::E1000 | Chip::E1000e => e1000::transmit(r, len),
+            Chip::Igc => igc::transmit(r, len),
+            Chip::Rtl8168 | Chip::Rtl8125 => realtek::transmit(r, len),
+        }
+        r.tail = next(r.tail);
+        r.tx_pending = true;
+        true
+    }
+
+    fn reclaim_tx(&mut self) {
+        if !self.offline && self.rings.tx_free() < TX_FREE_THRESHOLD {
+            self.drain_tx();
+        }
+    }
+
+    fn flush(&mut self) -> Doorbells {
+        let r = &mut self.rings;
+        if self.offline || (r.rx_pending.is_none() && !r.tx_pending) {
+            return Doorbells::default();
+        }
+        let rx = r.rx_pending.take();
+        let tx = core::mem::take(&mut r.tx_pending);
+        let published = Doorbells {
+            rx: rx.is_some(),
+            tx,
+            tx_low: tx && r.tx_free() < TX_FREE_THRESHOLD,
+        };
+        let (rdt, tdt) = match self.chip {
+            Chip::E1000 | Chip::E1000e => (e1000::RDT, e1000::TDT),
+            Chip::Igc => (igc::RDT, igc::TDT),
+            Chip::Rtl8168 | Chip::Rtl8125 => {
+                realtek::kick(&self.regs, self.chip);
+                return published;
             }
-            fence(Ordering::Acquire);
-            r.clean = next(r.clean);
+        };
+        fence(Ordering::SeqCst);
+        if let Some(last) = rx {
+            self.regs.write32(rdt, last);
         }
-        if old != r.clean {
-            self.stalled = None;
+        if tx {
+            self.regs.write32(tdt, r.tail as u32);
         }
-        // A TxPoll can be lost during a burst. Re-kick on progress, for both
-        // families, as the reference driver does.
-        if old != r.clean && r.clean != r.tail && matches!(self.chip, Chip::Rtl8168 | Chip::Rtl8125)
-        {
-            realtek::kick(&self.regs, self.chip);
-        }
+        published
     }
 }

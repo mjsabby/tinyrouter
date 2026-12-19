@@ -10,7 +10,7 @@ fn main() {
 mod firmware {
     use drivers::{Chip, Nic, NicDriver};
     use hal::{Instant, Platform, serial, serialln};
-    use router::{Config, MAX_PORTS, RouterEngine};
+    use router::{Config, MAX_PORTS, PacketBuf, RouterEngine};
 
     hal::entry!(start, cfg!(feature = "configured"), drivers::SLAB_SIZE);
 
@@ -158,8 +158,9 @@ mod firmware {
         };
         serialln!("router ready: ports={} epoch={}", nics.len(), cfg.epoch);
         let mut count = 0u32;
+        let mut pkt = PacketBuf::EMPTY;
         loop {
-            engine.poll_step(nics, Instant::now_ms());
+            engine.poll_with_buffer(nics, Instant::now_ms(), &mut pkt);
             count = count.wrapping_add(1);
             if count & 1023 == 0 {
                 console.poll(&mut engine);

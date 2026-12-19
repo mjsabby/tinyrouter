@@ -109,6 +109,8 @@ class Wire:
             assert checksum(ip[:20]) == 0
             size, = unpack("!H", ip[2:4])
             data = ip[20:size]
+        end = 40 + size if v6 else size
+        assert len(raw) == max(60, 14 + end) and not any(ip[end:]), "bad Ethernet padding"
         assert checksum(pseudo(src, dst, proto, len(data)) + data) == 0, data.hex()
         return data
 
@@ -153,6 +155,15 @@ def udp(lan, wan, client, uplink, remote):
     wan.ip(remote, uplink, 17, datagram(5353, mapped, b"answer"))
     reply = lan.recv_ip(remote, client, 17)
     assert unpack("!HH", reply[:4]) == (5353, 31001) and reply[8:] == b"answer"
+
+    # Cross a poll boundary without waiting between frames. A short packet
+    # after a long one must not inherit bytes from the reused RX buffer.
+    burst = [bytes([i]) * (1 if i % 2 == 0 else 1400) for i in range(33)]
+    for body in burst:
+        lan.ip(client, remote, 17, datagram(31001, 5353, body))
+    for body in burst:
+        got = wan.recv_ip(uplink, remote, 17)
+        assert unpack("!HH", got[:4]) == (mapped, 5353) and got[8:] == body
 
 
 def tcp(sport, dport, seq, ack, flags, data=b""):
@@ -316,6 +327,14 @@ def verify(root, wan, lan, log, qemu, previous, model, diagnostics):
         raise AssertionError("unexpected local TCP response")
     stats, replay = management(lan, root, epoch, H4, L4, "STATS")
     assert b"nat44=3 fw6=3 local_tcp_dropped=2" in stats, stats
+    perf, _ = management(lan, root, epoch, H4, L4, "SHOW_TABLES perf")
+    summary, *ports = perf.decode("ascii").splitlines()
+    assert "nat44_new=" in summary and len(ports) == 2, perf
+    for row in ports:
+        counts = {k: int(v) for k, v in (x.split("=") for x in row.split()[1:])}
+        assert 0 < counts["rx_db"] <= counts["rx_bursts"] <= counts["rx"], row
+        # The initial pair of DAD solicitations shares a TX doorbell.
+        assert 0 < counts["tx_db"] < counts["tx"] and counts["tx_drops"] == 0, row
     assert b"uptime_ms=" in management(lan, root, epoch, H6, L6, "PING")[0]
     qemu.stdin.write(b"stats\r")
     qemu.stdin.flush()
