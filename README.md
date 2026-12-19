@@ -93,7 +93,10 @@ The WAN link is not trusted further than these protocols require:
 
 - Transaction IDs come from boot entropy. DHCPv6 is heard only from a
   link-local server or relay, on the WAN's link-local address.
-- A DHCPv4 renewal is answered at the leased address and cannot move it.
+- DHCPv4 offers are checked for unusable addresses, subnet masks, gateways
+  and lease lifetimes before selecting a server. Selection preserves the
+  live fallback until a usable ACK arrives. A renewal is answered at the
+  leased address and cannot move it.
   With a static `wan=` beside `dhcp4=true`, only broadcast replies are
   accepted, so the server or relay must honor the broadcast flag. Set
   `dhcp4=false` or `dhcp6=false` where no server is expected.
@@ -119,9 +122,10 @@ inbound flows expire after 10 seconds. When a share or a probe window is
 full, the least recently active flow that is not established gives way.
 Established flows are never displaced; with only those left, new traffic
 is dropped. A TCP flow is established once the initiator acknowledges the
-responder's SYN and closes when both sides have sent FIN. The LAN host is
-believed about its own connection; a reset or FIN from the WAN counts only
-if its sequence number fits what the LAN host has acknowledged.
+responder's SYN and closes when both sides have sent FIN. A SYN after
+closure needs fresh admission and is charged to its new initiator. The
+LAN host is believed about its own connection; a reset or FIN from the WAN
+counts only if its sequence number fits what the LAN host has acknowledged.
 Queues, neighbor caches, unresolved packets and DHCP pools are also bounded.
 
 ## Management
@@ -181,11 +185,13 @@ two `e1000e` NICs. Use `cargo xtask test-qemu --nic e1000e` or `--nic e1000`
 to select one model. The host needs Python 3's standard library,
 `qemu-system-x86_64` with the Intel IOMMU model, and a matched pair of OVMF
 code/variables files. Set `QEMU`, `QEMU_DATA`, `OVMF_CODE` and `OVMF_VARS` to
-override host paths. It uses TCG, two private
-socket pairs and simulated Ethernet peers, not TAP, host routing, root or
-the Internet. It boots the generated FAT image, checks ping, UDP peer filtering and HTTP
-over both families, checks TCP silence, exercises COM1 and the real UDP
-CLI, then boots again with legacy PCI and the same NVRAM to check replay rejection.
+override host paths. It uses TCG, two private socket pairs and simulated
+Ethernet peers, not TAP, host routing, root or the Internet. It boots the
+generated FAT image, checks ping, UDP peer filtering and HTTP over both
+families, checks TCP reuse authorization and local TCP silence, exercises
+COM1 and the real UDP CLI, then boots again with legacy PCI and the same
+NVRAM to check replay rejection. A final boot with a malformed IVRS table
+checks that startup is refused and the machine resets after 30 seconds.
 `cargo xtask test-qemu --features bringup-diag` also checks serial traces.
 
 `cargo test --locked` replays, in `crates/router/src/tests/hardening.rs`,
@@ -198,8 +204,8 @@ asked for, and that every frame sent is well formed. For a long run:
 FUZZ_ITERS=4000000 FUZZ_SEEDS=6 cargo test --locked --release -p router fuzz
 ```
 
-Failure handling, none of which the QEMU suite or any hardware has
-exercised yet:
+Failure handling: QEMU exercises the malformed-remapper startup rejection
+and its delayed reset. Physical-machine recovery remains unqualified.
 
 - A panic prints to COM1 and restarts the machine after five seconds.
 - A startup stop (`HALT:`) or a failure before ExitBootServices restarts
@@ -216,10 +222,12 @@ exercised yet:
 1. Use a spare isolated machine with x86-64 UEFI, stable TSC, COM1 and
    two supported NICs. Confirm identity-mapped coherent DMA below 4 GiB,
    firmware UC mappings for PCI MMIO and no active remapping of DMA
-   addresses. The HAL retains UEFI page tables, not UEFI services. It stops
-   on active DMA remapping detected via DMAR/IVRS rather than disabling
-   protection. There is no IOMMU isolation. Every image requires EFI RNG
-   or RDSEED/RDRAND; configured images also require writable UEFI variables.
+   addresses. The HAL retains UEFI page tables, not UEFI services. An
+   unreadable ACPI table set or active/invalid DMAR/IVRS causes a delayed
+   restart before the router enables NIC bus mastering. There is no IOMMU
+   isolation.
+   Every image requires EFI RNG or RDSEED/RDRAND; configured images also
+   require writable UEFI variables.
 2. Build `cargo xtask image --config config --features bringup-diag`.
    Boot the raw image on disposable media with the production WAN
    disconnected. Check the watchdog/UEFI banner, TSC rate, exit success,

@@ -187,6 +187,45 @@ def http(lan, wan, client, uplink, remote):
     down(901, 101 + len(get), 0x19, response)
     up(101 + len(get), 902 + len(response), 0x11)
     down(902 + len(response), 102 + len(get), 0x10)
+    return mapped
+
+
+def tcp_reuse(lan, wan, client, uplink, remote, mapped):
+    port, service = 31567, 80
+
+    def denied_syn(mapped):
+        wan.ip(remote, uplink, 6, tcp(service, mapped, 9000, 0, 2))
+        kind, protocol = (b"\x86\xdd", 20) if ":" in client else (b"\x08\x00", 23)
+        try:
+            lan.receive(lambda b: b[12:14] == kind and len(b) > protocol and b[protocol] == 6, 0.3)
+        except TimeoutError:
+            return
+        raise AssertionError("WAN reopened a closed outbound TCP tuple")
+
+    def establish(isn):
+        lan.ip(client, remote, 6, tcp(port, service, isn, 0, 2))
+        sent = wan.recv_ip(uplink, remote, 6)
+        public, = unpack("!H", sent[:2])
+        assert (public == port) == (client == uplink)
+        assert sent[13] == 2
+        wan.ip(remote, uplink, 6, tcp(service, public, 5000, isn + 1, 0x12))
+        got = lan.recv_ip(remote, client, 6)
+        assert unpack("!HHII", got[:12]) == (service, port, 5000, isn + 1)
+        lan.ip(client, remote, 6, tcp(port, service, isn + 1, 5001, 0x10))
+        got = wan.recv_ip(uplink, remote, 6)
+        assert unpack("!HHII", got[:12]) == (public, service, isn + 1, 5001)
+        return public
+
+    # HTTP just closed with FINs. A new connection needs fresh permission.
+    denied_syn(mapped)
+    mapped = establish(1000)
+    lan.ip(client, remote, 6, tcp(port, service, 1001, 5001, 0x14))
+    assert wan.recv_ip(uplink, remote, 6)[13] == 0x14
+    denied_syn(mapped)
+    mapped = establish(90_000)
+    wan.ip(remote, uplink, 6, tcp(service, mapped, 5001, 90_001, 0x18, b"legitimate reply"))
+    got = lan.recv_ip(remote, client, 6)
+    assert got[20:] == b"legitimate reply"
 
 
 def management(lan, root, epoch, client, dst, cmd):
@@ -261,7 +300,8 @@ def verify(root, wan, lan, log, qemu, previous, model, diagnostics):
     for args in [(H4, W4, R4), (H6, H6, R6)]:
         ping(lan, wan, *args)
         udp(lan, wan, *args)
-        http(lan, wan, *args)
+        mapped = http(lan, wan, *args)
+        tcp_reuse(lan, wan, *args, mapped)
     if not diagnostics:
         # Force both DMA queues on both ports through wraparound.
         for _ in range(256):
@@ -287,11 +327,32 @@ def verify(root, wan, lan, log, qemu, previous, model, diagnostics):
     if diagnostics:
         diagnostic = log.read_bytes()
         assert b"PCI " in diagnostic and b"bars=" in diagnostic and b"rx [" in diagnostic
-    print(f"OVMF/{model}: ARP, NDP, NAT44, native IPv6, ping, UDP filtering, HTTP, local TCP silence, serial and encrypted CLI OK")
+    print(f"OVMF/{model}: ARP, NDP, NAT44, native IPv6, ping, UDP filtering, HTTP, TCP reuse authorization, local TCP silence, serial and encrypted CLI OK")
     print(stats.decode().strip())
     assert b"rebooting" in management(lan, root, epoch, H4, L4, "REBOOT")[0]
     assert qemu.wait(timeout=5) == 0
     return epoch, replay
+
+
+def verify_startup_failure(log, qemu):
+    marker = b"HALT: active or invalid DMAR/IVRS; direct DMA unavailable"
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline and qemu.poll() is None:
+        text = log.read_bytes() if log.exists() else b""
+        assert b"router ready:" not in text, "started forwarding with an unsafe DMA topology"
+        if marker in text and b"restarting in 30 s" in text:
+            break
+        if b"PANIC " in text:
+            raise AssertionError("startup fault caused a panic")
+        time.sleep(0.1)
+    else:
+        raise AssertionError("did not reject the invalid IVRS table")
+    started = time.monotonic()
+    assert qemu.wait(timeout=45) == 0, "startup failure did not reset the machine"
+    elapsed = time.monotonic() - started
+    assert elapsed >= 25, f"startup reset was too early: {elapsed:.1f} s"
+    assert b"router ready:" not in log.read_bytes()
+    print(f"OVMF/invalid-IVRS: refused startup and reset after {elapsed:.1f} s", flush=True)
 
 
 def main(root):
@@ -316,23 +377,33 @@ def main(root):
         shutil.copyfile(VARS, root / "vars.fd")
         previous = boot(root, model, bool(opts.features), None)
         boot(root, model, bool(opts.features), previous)
+    # An IVRS table shorter than its fixed header has a valid ACPI checksum,
+    # but cannot establish the state of DMA remapping. OVMF does not need an
+    # AMD remapper to pass this table to the image.
+    (root / "invalid-ivrs.bin").write_bytes(bytes(11))
+    shutil.copyfile(VARS, root / "vars.fd")
+    boot(root, next(iter(models)), bool(opts.features), None, invalid_remapper=True)
 
 
-def boot(root, model, diagnostics, previous):
+def boot(root, model, diagnostics, previous, invalid_remapper=False):
     log = root / "serial"
     wan, lan = Wire(WAN, GATE), Wire(LAN, HOST)
     machine = "pc" if previous else "q35"
-    print(f"Booting {machine} with two {model} NICs", flush=True)
+    print(f"Booting {machine} with two {model} NICs" + (" (invalid IVRS)" if invalid_remapper else ""), flush=True)
     args = [os.environ.get("QEMU", "qemu-system-x86_64"), "-machine", f"{machine},accel=tcg",
             "-m", "256", "-smp", "1", "-cpu", "max", "-nodefaults", "-no-reboot", "-display", "none",
             "-monitor", "none", "-serial", "stdio",
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={CODE}",
             "-drive", f"if=pflash,unit=1,format=raw,file={root}/vars.fd",
-            "-drive", f"format=raw,file={root}/build/tinyrouter.img"]
+            "-drive", f"if=none,id=router_disk,format=raw,file={root}/build/tinyrouter.img",
+            "-device", "ide-hd,drive=router_disk,bootindex=1",
+            "-boot", "strict=on"]
     if os.environ.get("QEMU_DATA"):
         args += ["-L", os.environ["QEMU_DATA"]]
     if not previous:
         args += ["-device", "intel-iommu"]
+    if invalid_remapper:
+        args += ["-acpitable", f"sig=IVRS,rev=2,data={root}/invalid-ivrs.bin"]
     for i, wire in enumerate((wan, lan)):
         args += ["-netdev", f"socket,id=n{i},fd={wire.child.fileno()}",
                  "-device", f"{model},addr={i + 3},netdev=n{i},mac={wire.router.hex(':')},romfile="]
@@ -342,6 +413,8 @@ def boot(root, model, diagnostics, previous):
         wan.child.close()
         lan.child.close()
         try:
+            if invalid_remapper:
+                return verify_startup_failure(log, qemu)
             return verify(root, wan, lan, log, qemu, previous, model, diagnostics)
         except Exception:
             if log.exists():
