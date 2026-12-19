@@ -1,7 +1,7 @@
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::crypto::siphash;
-use crate::packet::{ICMP, ICMP6, Ip, Segment, TCP, UDP};
+use crate::packet::{ICMP, ICMP6, Ip, Mac, Segment, TCP, UDP};
 
 pub const FIRST_DYNAMIC: u16 = 49152;
 pub const MAX_FLOWS: usize = 16384;
@@ -13,6 +13,9 @@ const PROBES: usize = 64;
 const ACK_WINDOW: u32 = 1 << 16;
 const RST_WINDOW: u32 = 1 << 16;
 const FIN_WINDOW: u32 = 1 << 22;
+/// How long the LAN host of an established flow must have been silent
+/// before a share that is spent may take that flow back.
+const IDLE: u64 = 30_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Rule {
@@ -37,6 +40,14 @@ fn wide(addr: IpAddr) -> [u64; 2] {
         IpAddr::V6(a) => a.to_bits(),
     };
     [(n >> 64) as u64, n as u64]
+}
+
+/// The network a remote peer is counted with: its IPv4 /24 or IPv6 /48.
+fn network(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V4(a) => Ipv4Addr::from_bits(a.to_bits() & !0xff).into(),
+        IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() & !(u128::MAX >> 48)).into(),
+    }
 }
 
 impl Key {
@@ -78,7 +89,7 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Syn { from_lan: bool, answered: bool },
     Open,
@@ -101,14 +112,24 @@ struct Entry {
     lan_ack: Option<u32>,
     /// Sequence number following the LAN host's SYN or SYN-ACK.
     lan_isn: u32,
+    /// Whose share this flow is charged to: the bucket of the LAN host that
+    /// opened it, or of the remote network if it was opened from the WAN.
+    owner: u8,
 }
+
+// Probing reads whole slots. PERFORMANCE.md counts on their size.
+const _: () = assert!(size_of::<Option<Entry>>() == 72);
 
 impl Entry {
     fn ttl(&self) -> u64 {
         if self.awaiting_lan {
             return 10_000;
         }
-        match (self.key.proto, self.state) {
+        Self::lifetime(self.key.proto, self.state)
+    }
+
+    fn lifetime(proto: u8, state: State) -> u64 {
+        match (proto, state) {
             (TCP, State::Syn { .. }) => 60_000,
             (TCP, State::Open) => 3_600_000,
             (TCP, State::Closing) => 30_000,
@@ -117,31 +138,63 @@ impl Entry {
         }
     }
 
-    /// Established flows are never displaced. A forwarded UDP flow can be
-    /// recreated by its rule at any time, so it never needs that protection,
-    /// and a spoofed sender could otherwise earn it with two datagrams.
-    fn assured(&self) -> bool {
+    /// When the LAN host last sent on this flow. Before it has: when the
+    /// flow was opened from the WAN. Once it is closed: when it closed.
+    fn seen(&self) -> u64 {
+        self.expires.saturating_sub(self.ttl())
+    }
+
+    /// Established flows in use are never displaced. A TCP flow counts from
+    /// its handshake until the LAN host starts to close it: connections
+    /// that a peer opened and abandoned do not keep that standing once the
+    /// host has given up on them. A forwarded UDP flow can be recreated by
+    /// its rule at any time, so it never needs that protection, and a
+    /// spoofed sender could otherwise earn it with two datagrams.
+    fn established(&self) -> bool {
         match self.key.proto {
-            TCP => matches!(self.state, State::Open),
+            TCP => matches!(self.state, State::Open) && !self.lan_fin,
             UDP => self.replied && !self.from_wan,
             _ => false,
         }
     }
 
+    /// A flow lives for as long as its state allows, counted from the last
+    /// packet of its LAN host. What arrives from the WAN can change that
+    /// state, and so end the flow or give an answered handshake its hour,
+    /// but never restarts the count: a remote peer cannot hold state open,
+    /// or keep it looking busy, on its own. A closed flow lingers once.
     fn touch(&mut self, now: u64, seg: Segment, outbound: bool) {
-        if self.awaiting_lan && !outbound {
+        let before = self.state;
+        if outbound {
+            self.awaiting_lan = false;
+            self.replied |= self.from_wan;
+            if self.key.proto == TCP {
+                self.track(seg, true);
+            }
+            if before != State::Closing {
+                self.expires = now.saturating_add(self.ttl());
+            }
+            return;
+        }
+        if self.awaiting_lan {
             // Repeated inbound SYNs/datagrams cannot keep an unanswered forward alive.
             if self.expires == 0 {
                 self.expires = now.saturating_add(self.ttl());
             }
             return;
         }
-        self.awaiting_lan = false;
-        self.replied |= outbound == self.from_wan;
-        if self.key.proto == TCP {
-            self.track(seg, outbound);
+        self.replied |= !self.from_wan;
+        if self.key.proto != TCP {
+            return;
         }
-        self.expires = now.saturating_add(self.ttl());
+        self.track(seg, false);
+        if self.state != before {
+            let since = match self.state {
+                State::Closing => now,
+                _ => self.expires.saturating_sub(Self::lifetime(TCP, before)),
+            };
+            self.expires = since.saturating_add(self.ttl());
+        }
     }
 
     /// The LAN host is trusted about its own endpoint. The WAN side can be
@@ -191,8 +244,11 @@ enum Scope {
     Any,
     /// Opened from the WAN: the inbound share is spent.
     Inbound,
+    /// Opened from the remote network in this bucket: its part of the
+    /// inbound share is spent.
+    Source(u8),
     /// Opened by the LAN host in this bucket: its own share is spent.
-    Host(usize),
+    Host(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +274,8 @@ pub struct Table<const N: usize, const M: usize = 0> {
     mappings: [Option<Mapping>; M],
     /// Flows opened by each LAN host, in keyed buckets.
     hosts: [u16; 256],
+    /// Flows opened from each remote network, in keyed buckets.
+    sources: [u16; 256],
     secret: [u64; 2],
     inbound: usize,
     cursor: usize,
@@ -231,6 +289,7 @@ impl<const N: usize, const M: usize> Table<N, M> {
             slots: [None; N],
             mappings: [None; M],
             hosts: [0; 256],
+            sources: [0; 256],
             secret: [0; 2],
             inbound: 0,
             cursor: 0,
@@ -243,6 +302,7 @@ impl<const N: usize, const M: usize> Table<N, M> {
         self.slots.fill(None);
         self.mappings.fill(None);
         self.hosts.fill(0);
+        self.sources.fill(0);
         self.inbound = 0;
     }
 
@@ -272,8 +332,18 @@ impl<const N: usize, const M: usize> Table<N, M> {
         }
     }
 
-    fn host(&self, lan: IpAddr) -> usize {
-        (siphash(self.secret, wide(lan)) & 255) as usize
+    /// A LAN host is its Ethernet address, however many source addresses
+    /// it sends from: an IPv6 host has several, and anyone can take more.
+    fn host(&self, mac: Mac) -> u8 {
+        let [a, b, c, d, e, f] = mac;
+        siphash(self.secret, [u64::from_be_bytes([0, 0, a, b, c, d, e, f])]) as u8
+    }
+
+    /// A remote peer is its network: one address is as easy to change as
+    /// a port. Hashed over three words, apart from hosts and flow keys.
+    fn source(&self, remote: IpAddr) -> u8 {
+        let [a, b] = wide(network(remote));
+        siphash(self.secret, [a, b, 0]) as u8
     }
 
     /// New flows from the WAN may hold a quarter of the table.
@@ -281,9 +351,31 @@ impl<const N: usize, const M: usize> Table<N, M> {
         (N / 4).max(1)
     }
 
-    /// So may any one LAN host (bucket), though never fewer than 16 flows.
+    /// One remote network (bucket) may hold a quarter of that quarter,
+    /// though never fewer than 16 flows. Shares are enforced within a probe
+    /// window, where a much smaller one would often have no flow to return.
+    fn source_share() -> usize {
+        (N / 16).max(16)
+    }
+
+    /// Any one LAN host (bucket) may hold a quarter of the table, though
+    /// never fewer than 16 flows.
     fn host_share() -> usize {
         (N / 4).max(16)
+    }
+
+    fn spent(&self, scope: Scope) -> bool {
+        let reached = |counts: &[u16; 256], owner: u8, share: usize| {
+            counts
+                .get(usize::from(owner))
+                .is_some_and(|held| usize::from(*held) >= share)
+        };
+        match scope {
+            Scope::Any => false,
+            Scope::Inbound => self.inbound >= Self::inbound_share(),
+            Scope::Source(owner) => reached(&self.sources, owner, Self::source_share()),
+            Scope::Host(owner) => reached(&self.hosts, owner, Self::host_share()),
+        }
     }
 
     fn retire(&mut self, i: usize, now: u64) {
@@ -297,14 +389,15 @@ impl<const N: usize, const M: usize> Table<N, M> {
             self.expirations = self.expirations.saturating_add(1);
         }
         entry.expires = 0;
-        let (lan, from_wan, public) = (entry.key.lan, entry.from_wan, entry.public);
-        if from_wan {
+        let (owner, from_wan, public) = (usize::from(entry.owner), entry.from_wan, entry.public);
+        let counts = if from_wan {
             self.inbound = self.inbound.saturating_sub(1);
+            &mut self.sources
         } else {
-            let host = self.host(lan);
-            if let Some(count) = self.hosts.get_mut(host) {
-                *count = count.saturating_sub(1);
-            }
+            &mut self.hosts
+        };
+        if let Some(count) = counts.get_mut(owner) {
+            *count = count.saturating_sub(1);
         }
         if let Some(port) = public.checked_sub(FIRST_DYNAMIC)
             && let Some(Some(mapping)) = self.mappings.get_mut(usize::from(port))
@@ -388,29 +481,45 @@ impl<const N: usize, const M: usize> Table<N, M> {
         vacant.map(|i| (i, false))
     }
 
-    /// The least recently active flow in this key's probe window that is not
-    /// established and belongs to `scope`.
+    /// The flow in this key's probe window that gives way to it within
+    /// `scope`: the least recently active one that is not established.
+    /// Failing that, a share that is spent takes back an established flow
+    /// whose LAN host has been silent for `IDLE`: the inbound share any of
+    /// its own, a remote network or a LAN host only one of the same network
+    /// or address, so that neighbors in a bucket lose nothing that works.
+    /// A full probe window alone never displaces an established flow.
     fn displace(&self, key: Key, now: u64, scope: Scope) -> Option<usize> {
         let start = key.hash(self.secret, false);
-        let mut oldest: Option<(u64, usize)> = None;
+        let mut oldest: Option<(bool, u64, usize)> = None;
         for delta in 0..N.min(PROBES) {
             let i = start.wrapping_add(delta).checked_rem(N)?;
-            if let Some(Some(e)) = self.slots.get(i)
-                && e.expires > now
-                && !e.assured()
-                && match scope {
-                    Scope::Any => true,
-                    Scope::Inbound => e.from_wan,
-                    Scope::Host(host) => !e.from_wan && self.host(e.key.lan) == host,
-                }
-            {
-                let seen = e.expires.saturating_sub(e.ttl());
-                if oldest.is_none_or(|(t, _)| seen < t) {
-                    oldest = Some((seen, i));
-                }
+            let Some(Some(e)) = self.slots.get(i) else {
+                continue;
+            };
+            let member = match scope {
+                Scope::Any => true,
+                Scope::Inbound => e.from_wan,
+                Scope::Source(owner) => e.from_wan && e.owner == owner,
+                Scope::Host(owner) => !e.from_wan && e.owner == owner,
+            };
+            if e.expires <= now || !member {
+                continue;
+            }
+            let (established, seen) = (e.established(), e.seen());
+            let kin = || match scope {
+                Scope::Any => false,
+                Scope::Inbound => true,
+                Scope::Source(_) => network(e.key.remote) == network(key.remote),
+                Scope::Host(_) => e.key.lan == key.lan,
+            };
+            if established && (now.saturating_sub(seen) < IDLE || !kin()) {
+                continue;
+            }
+            if oldest.is_none_or(|(rank, t, _)| (established, seen) < (rank, t)) {
+                oldest = Some((established, seen, i));
             }
         }
-        oldest.map(|(_, i)| i)
+        oldest.map(|(_, _, i)| i)
     }
 
     pub fn contains(&self, key: Key, now: u64) -> bool {
@@ -433,30 +542,32 @@ impl<const N: usize, const M: usize> Table<N, M> {
         Some(target.key)
     }
 
-    /// `create` is None for return-only traffic, zero for a dynamic port, or
-    /// a reserved port for a static forward. The dynamic port is a reverse index.
+    /// `host` is the Ethernet address a packet from the LAN came from, None
+    /// for one from the WAN. `create` is None for return-only traffic, zero
+    /// for a dynamic port, or a reserved port for a static forward. The
+    /// dynamic port is a reverse index.
     pub fn admit(
         &mut self,
         key: Key,
         now: u64,
         seg: Segment,
-        outbound: bool,
+        host: Option<Mac>,
         create: Option<u16>,
     ) -> Option<u16> {
-        self.admit_at(key, now, seg, outbound, create, self.find(key, now))
+        self.admit_at(key, now, seg, host, create, self.find(key, now))
     }
 
     pub fn admit_inbound(&mut self, target: Inbound, now: u64, seg: Segment) -> Option<u16> {
         let Inbound { key, public, slot } = target;
         let Some(i) = slot else {
-            return self.admit(key, now, seg, false, Some(public));
+            return self.admit(key, now, seg, None, Some(public));
         };
         // Fail closed if the slot has expired or been reused since reverse().
         let entry = self.slots.get(i)?.as_ref()?;
         if entry.expires <= now || entry.public != public || entry.key != key {
             return None;
         }
-        self.admit_at(key, now, seg, false, None, Some((i, true)))
+        self.admit_at(key, now, seg, None, None, Some((i, true)))
     }
 
     fn admit_at(
@@ -464,10 +575,11 @@ impl<const N: usize, const M: usize> Table<N, M> {
         key: Key,
         now: u64,
         seg: Segment,
-        outbound: bool,
+        host: Option<Mac>,
         create: Option<u16>,
         mut found: Option<(usize, bool)>,
     ) -> Option<u16> {
+        let outbound = host.is_some();
         if let Some((i, true)) = found
             && key.proto == TCP
             && seg.flags & 0x17 == 2
@@ -487,22 +599,29 @@ impl<const N: usize, const M: usize> Table<N, M> {
                 return None;
             }
             // A flow that is not established gives way to a new one: within
-            // the WAN's share or one LAN host's share once that is spent, and
-            // from anyone once this key's whole probe window is in use.
-            // Floods of unanswered openers then displace each other, not
-            // working connections, and no single party can fill the table.
-            let host = self.host(key.lan);
-            let spent = if outbound {
-                (usize::from(*self.hosts.get(host)?) >= Self::host_share())
-                    .then_some(Scope::Host(host))
-            } else {
-                (self.inbound >= Self::inbound_share()).then_some(Scope::Inbound)
+            // a share once that is spent (a LAN host's, a remote network's
+            // or the WAN's as a whole), and from anyone once this key's
+            // whole probe window is in use. Floods of unanswered openers
+            // then displace each other, not working connections, and no
+            // single host or remote network can fill the table.
+            let (owner, shares) = match host {
+                Some(mac) => {
+                    let owner = self.host(mac);
+                    (owner, [Some(Scope::Host(owner)), None])
+                }
+                None => {
+                    let owner = self.source(key.remote);
+                    (owner, [Some(Scope::Source(owner)), Some(Scope::Inbound)])
+                }
             };
             let mut slot = found.map(|(i, _)| i);
-            if let Some(scope) = spent {
-                let displaced = self.displace(key, now, scope)?;
-                self.retire(displaced, now);
-                slot.get_or_insert(displaced);
+            for scope in shares.into_iter().flatten() {
+                // One flow given up can settle both of the WAN's shares.
+                if self.spent(scope) {
+                    let displaced = self.displace(key, now, scope)?;
+                    self.retire(displaced, now);
+                    slot.get_or_insert(displaced);
+                }
             }
             let i = match slot {
                 Some(i) => i,
@@ -514,12 +633,14 @@ impl<const N: usize, const M: usize> Table<N, M> {
             } else {
                 requested
             };
-            if outbound {
-                let count = self.hosts.get_mut(host)?;
-                *count = count.saturating_add(1);
+            let counts = if outbound {
+                &mut self.hosts
             } else {
                 self.inbound = self.inbound.saturating_add(1);
-            }
+                &mut self.sources
+            };
+            let count = counts.get_mut(usize::from(owner))?;
+            *count = count.saturating_add(1);
             *self.slots.get_mut(i)? = Some(Entry {
                 key,
                 public,
@@ -535,6 +656,7 @@ impl<const N: usize, const M: usize> Table<N, M> {
                 wan_fin: false,
                 lan_ack: None,
                 lan_isn: 0,
+                owner,
             });
             self.admissions = self.admissions.saturating_add(1);
             i
@@ -582,23 +704,34 @@ impl<const N: usize, const M: usize> Table<N, M> {
     /// Recount everything the counters claim. A flow counts from creation
     /// until it is retired, which is when `expires` returns to zero.
     pub(crate) fn audit(&self) {
-        let (mut inbound, mut hosts, mut peers) = (0usize, [0usize; 256], [0usize; M]);
+        let (mut inbound, mut peers) = (0usize, [0usize; M]);
+        let (mut hosts, mut sources) = ([0usize; 256], [0usize; 256]);
         for e in self.slots.iter().flatten().filter(|e| e.expires != 0) {
             let dynamic = e.public.checked_sub(FIRST_DYNAMIC).map(usize::from);
             if let Some(n) = dynamic.and_then(|i| peers.get_mut(i)) {
                 *n = n.saturating_add(1);
             }
-            if e.from_wan {
+            let counts = if e.from_wan {
+                assert_eq!(e.owner, self.source(e.key.remote), "source bucket");
                 inbound = inbound.saturating_add(1);
-            } else if let Some(n) = hosts.get_mut(self.host(e.key.lan)) {
+                &mut sources
+            } else {
+                &mut hosts
+            };
+            if let Some(n) = counts.get_mut(usize::from(e.owner)) {
                 *n = n.saturating_add(1);
             }
         }
         assert_eq!(self.inbound, inbound, "inbound flows");
         assert!(inbound <= Self::inbound_share());
-        for (bucket, (held, counted)) in self.hosts.iter().zip(hosts).enumerate() {
-            assert_eq!(usize::from(*held), counted, "host bucket {bucket}");
-            assert!(counted <= Self::host_share());
+        for (name, held, counted, share) in [
+            ("host", &self.hosts, hosts, Self::host_share()),
+            ("source", &self.sources, sources, Self::source_share()),
+        ] {
+            for (bucket, (held, counted)) in held.iter().zip(counted).enumerate() {
+                assert_eq!(usize::from(*held), counted, "{name} bucket {bucket}");
+                assert!(counted <= share, "{name} bucket {bucket} over its share");
+            }
         }
         for (port, (mapping, counted)) in self.mappings.iter().zip(peers).enumerate() {
             let held = mapping.map_or(0, |m| usize::from(m.peers));

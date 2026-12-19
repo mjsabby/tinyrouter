@@ -10,6 +10,10 @@ const NOT_FOUND: usize = ERROR | 14;
 const PAGE: usize = 4096;
 const MAP_SIZE: usize = 256 * 1024;
 const STACK_SIZE: usize = 16 * 1024 * 1024;
+/// Seconds a start may take, a failed one's 30 s pause included, and the
+/// code logged if it takes longer. The firmware reserves codes to 0xffff.
+const WATCHDOG: usize = 120;
+const WATCHDOG_CODE: u64 = 0x10000;
 
 #[repr(C)]
 struct Header {
@@ -285,11 +289,12 @@ pub unsafe fn enter(
         return INVALID_PARAMETER;
     };
     crate::RUNTIME.store(sys.runtime as usize, Ordering::Relaxed);
-    let status = (bs.watchdog)(0, 0, 0, core::ptr::null());
+    // The boot manager arms the watchdog before it starts an image. Keep it
+    // running until just before ExitBootServices, so that a firmware call
+    // that never returns ends in a restart too. A platform without one is
+    // where it was.
+    let _ = (bs.watchdog)(WATCHDOG, WATCHDOG_CODE, 0, core::ptr::null());
     serial::init();
-    if status != 0 {
-        fail(bs, status);
-    }
     serialln!("tinyrouter: UEFI");
     // SAFETY: UEFI supplies the active text console protocol if present.
     if let Some(console) = unsafe { sys.console.as_ref() } {
@@ -297,18 +302,24 @@ pub unsafe fn enter(
         (console.output)(console, text.as_ptr());
     }
     match prepare(sys, bs, image, run, managed, slab_size) {
-        Err(status) => fail(bs, status),
+        Err(status) => fail(Some(bs), status),
         Ok(never) => match never {},
     }
 }
 
-/// Startup failed before ExitBootServices. Returning would hand control to
-/// the boot manager, whose next option may well be a network boot on the
-/// port facing the WAN. Restart instead: a transient fault gets another
-/// attempt, a lasting one repeats this message.
-fn fail(bs: &Boot, status: usize) -> ! {
+/// Startup failed. Returning would hand control to the boot manager, whose
+/// next option may well be a network boot on the port facing the WAN.
+/// Restart instead: a transient fault gets another attempt, a lasting one
+/// repeats this message. Boot Services time the pause while they may still
+/// be called. Without them the calibrated TSC does.
+fn fail(bs: Option<&Boot>, status: usize) -> ! {
     serialln!("boot failed: {status:#x}; restarting in 30 s");
-    (bs.stall)(30_000_000);
+    match bs {
+        Some(bs) => {
+            (bs.stall)(30_000_000);
+        }
+        None => clock::Instant::delay_ms(30_000),
+    }
     crate::reset()
 }
 
@@ -372,8 +383,26 @@ fn prepare(
         seed,
         slabs,
     };
+    // Nothing below can hang in the firmware but ExitBootServices itself,
+    // which ends the watchdog when it succeeds. Disable it first all the
+    // same: firmware that neglects to must not reset a running router.
+    let disarmed = (bs.watchdog)(0, 0, 0, core::ptr::null());
+    if disarmed != 0 {
+        return Err(disarmed);
+    }
+    // After the first call to ExitBootServices, successful or not, only the
+    // memory map services may be used (UEFI 2.10, 7.4.6): the firmware may
+    // have shut the others down, Stall among them. A failure from here on
+    // is therefore not returned to the caller.
+    let mut status = INVALID_PARAMETER;
     for _ in 0..3 {
-        let (_, key) = bs.map(&mut scratch)?;
+        let key = match bs.map(&mut scratch) {
+            Ok((_, key)) => key,
+            Err(error) => {
+                status = error;
+                break;
+            }
+        };
         match (bs.exit)(image, key) {
             INVALID_PARAMETER => continue,
             0 => {
@@ -395,8 +424,11 @@ fn prepare(
                         options(noreturn));
                 }
             }
-            e => return Err(e),
+            error => {
+                status = error;
+                break;
+            }
         }
     }
-    Err(INVALID_PARAMETER)
+    fail(None, status)
 }

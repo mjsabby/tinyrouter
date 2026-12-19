@@ -469,16 +469,17 @@ fn reopening_a_tcp_tuple_reassigns_its_quota() {
         remote: R6.into(),
         service: 443,
     };
+    let opener = |lan: bool| lan.then_some(HOST);
     for originally_inbound in [false, true] {
         // One inbound slot: changing direction must release the old owner's
         // share and charge the new one through normal admission.
         let mut flows = Table::<4>::new();
         flows
-            .admit(key, 0, flags(2), !originally_inbound, Some(0))
+            .admit(key, 0, flags(2), opener(!originally_inbound), Some(0))
             .unwrap();
-        flows.admit(key, 1, flags(4), true, None).unwrap();
+        flows.admit(key, 1, flags(4), Some(HOST), None).unwrap();
         flows
-            .admit(key, 2, flags(2), originally_inbound, Some(0))
+            .admit(key, 2, flags(2), opener(originally_inbound), Some(0))
             .unwrap();
         if !originally_inbound {
             assert!(
@@ -488,7 +489,7 @@ fn reopening_a_tcp_tuple_reassigns_its_quota() {
         }
         flows.audit();
         let other = Key { port: 40001, ..key };
-        flows.admit(other, 3, flags(2), false, Some(0)).unwrap();
+        flows.admit(other, 3, flags(2), None, Some(0)).unwrap();
         assert_eq!(flows.contains(key, 3), originally_inbound);
         assert!(flows.contains(other, 3));
         flows.audit();
@@ -982,7 +983,7 @@ fn a_lan_prefix_is_never_shared_with_the_wan() {
 }
 
 #[test]
-fn a_withheld_command_expires_and_hello_replay_is_rate_limited() {
+fn a_withheld_command_expires_and_a_replayed_handshake_reserves_nothing() {
     let mut lab = Lab::new();
     lab.neighbors();
     let pkt = |b: &[u8]| udp(H4.into(), L4.into(), 17000, MANAGEMENT_PORT, b).unwrap();
@@ -1005,22 +1006,27 @@ fn a_withheld_command_expires_and_hello_replay_is_rate_limited() {
     lab.rx(1, pkt(&late));
     lab.empty();
     assert!(lab.r.rules.iter().all(Option::is_none));
-    // One sniffed HELLO, replayed: a burst of sixteen, refilled over time.
-    let sniffed = mgmt::hello(&[42; 32], &[9; 16]);
-    let before = lab.r.issued;
+    // Everything one CLI run sent, sniffed and replayed. The HELLO is
+    // answered with a quote each time, which reserves nothing; the claim
+    // named a counter value that its own grant left behind.
+    let challenge = [9; 16];
+    let hello = mgmt::hello(&[42; 32], &challenge);
+    lab.rx(1, pkt(&hello));
+    let claim = mgmt::claim(&[42; 32], &challenge, &lab.take(1).bytes()[42..]).unwrap();
+    lab.rx(1, pkt(&claim));
+    let granted = lab.take(1);
+    assert!(mgmt::session(&[42; 32], &challenge, &granted.bytes()[42..]).is_some());
+    let before = (lab.r.issued, lab.r.last_nonce);
+    assert_eq!(before.0, EPOCH + 4);
     for _ in 0..1000 {
-        lab.rx(1, pkt(&sniffed));
+        lab.rx(1, pkt(&hello));
+        lab.rx(1, pkt(&claim));
     }
-    assert_eq!(lab.r.issued - before, 16);
-    lab.tick(lab.r.now + 1000);
-    for _ in 0..1000 {
-        lab.rx(1, pkt(&sniffed));
-    }
-    assert_eq!(lab.r.issued - before, 16 + 16);
+    assert_eq!(lab.nics[1].tx.len(), 1000, "quotes only");
+    assert_eq!((lab.r.issued, lab.r.last_nonce), before);
     lab.clear();
-    // The administrator is served as soon as a token is back.
-    lab.tick(lab.r.now + 20);
-    assert_eq!(lab.command(lab.r.issued + 1, "STATS")[..6], *b"nat44=");
+    // The administrator is served in the middle of it.
+    assert_eq!(lab.command(EPOCH + 5, "STATS")[..6], *b"nat44=");
 }
 
 #[test]
@@ -1210,4 +1216,342 @@ fn siphash_2_4_reference_vectors() {
     );
     let five = core::array::from_fn::<u64, 5, _>(|i| word(i as u64));
     assert_eq!(crypto::siphash(key, five), 0x0e3e_a96b_5304_a7d0);
+}
+
+#[test]
+fn a_remote_peer_cannot_hold_flows_open_or_pin_a_lan_hosts_share() {
+    big(|| {
+        let mut lab = Big::new();
+        let server: IpAddr = Ipv4Addr::new(198, 51, 100, 66).into();
+        let (h, w): (IpAddr, IpAddr) = (H4.into(), W4.into());
+        // A page the host visits has it open flows to one server until its
+        // share is spent. The server answers each of them once...
+        let mut flows = Vec::new();
+        for n in 0..4096u16 {
+            let (sport, dport) = (20_000 + n % 64, 1024 + n / 64);
+            lab.rx(1, HOST, udp(h, server, sport, dport, b"stun").unwrap());
+            let public = inspect(&lab.nics[0].tx.pop_front().unwrap()).1.src;
+            lab.rx(0, GATE, udp(server, w, dport, public, b"ok").unwrap());
+            flows.push((dport, public));
+        }
+        assert_eq!(lab.r.active_flows().0, 4096);
+        lab.clear();
+        let keepalives = |lab: &mut Big| {
+            for (dport, public) in &flows {
+                lab.rx(
+                    0,
+                    GATE,
+                    udp(server, w, *dport, *public, b"keepalive").unwrap(),
+                );
+            }
+            let delivered = lab.nics[1].tx.len();
+            lab.clear();
+            delivered
+        };
+        // ...and from then on keeps every one of them busy from outside.
+        // What the host itself has not used for 30 s gives way to what it
+        // opens next.
+        let start = lab.r.now;
+        for (after, base) in [(31_000, 30_000u16), (62_000, 31_000), (93_000, 32_000)] {
+            lab.r.poll_step(&mut lab.nics, start + after);
+            keepalives(&mut lab);
+            for sport in base..base + 200 {
+                lab.rx(1, HOST, tcp(h, R4.into(), sport, 443, 2));
+            }
+            assert_eq!(lab.nics[0].tx.len(), 200);
+            lab.clear();
+        }
+        // Two minutes after the host last sent on them they are gone,
+        // whatever arrived in the meantime.
+        lab.r.poll_step(&mut lab.nics, start + 119_000);
+        assert!(keepalives(&mut lab) > 3000);
+        lab.r.poll_step(&mut lab.nics, start + 120_000);
+        assert_eq!(keepalives(&mut lab), 0);
+        lab.r.nat.audit();
+    });
+}
+
+#[test]
+fn a_closed_tcp_tuple_lingers_once_whoever_keeps_sending() {
+    let (h, r, w): (IpAddr, IpAddr, IpAddr) = (H4.into(), R4.into(), W4.into());
+    let mut lab = Lab::new();
+    lab.neighbors();
+    let mapped = handshake(&mut lab, 1000);
+    lab.rx(1, tcp_at(h, r, (40000, 443), 0x11, 1001, 5001));
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x11, 5001, 1002));
+    lab.clear();
+    let closed = lab.r.now;
+    // The peer goes on sending, and the host resets every segment.
+    for after in [10_000, 20_000, 29_999] {
+        lab.tick(closed + after);
+        lab.neighbors();
+        lab.rx(0, tcp_at(r, w, (443, mapped), 0x18, 5002, 1002));
+        assert_eq!(lab.nics[1].tx.len(), 1, "within the linger");
+        lab.rx(1, tcp_at(h, r, (40000, 443), 4, 1002, 0));
+        lab.clear();
+    }
+    lab.tick(closed + 30_000);
+    lab.neighbors();
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x18, 5002, 1002));
+    lab.empty();
+    assert_eq!(lab.r.active_flows(), (0, 0));
+}
+
+/// A real handshake to the forwarded port, from a host that sees the
+/// server's answers. False if the router did not let the SYN through.
+fn connect(lab: &mut Big, client: IpAddr, sport: u16) -> bool {
+    let (h, w): (IpAddr, IpAddr) = (H4.into(), W4.into());
+    lab.rx(0, GATE, tcp_at(client, w, (sport, 443), 2, 77, 0));
+    let answered = lab.nics[1].tx.pop_front().is_some();
+    if answered {
+        lab.rx(1, HOST, tcp_at(h, client, (8443, sport), 0x12, 900, 78));
+        lab.rx(0, GATE, tcp_at(client, w, (sport, 443), 0x10, 78, 901));
+    }
+    lab.clear();
+    answered
+}
+
+fn forwarding_https() -> Big {
+    let mut lab = Big::new();
+    lab.r.rules[0] = Some(Rule {
+        proto: TCP,
+        public: 443,
+        lan: H4.into(),
+        port: 8443,
+    });
+    lab
+}
+
+#[test]
+fn abandoned_connections_cannot_lock_a_port_forward() {
+    big(|| {
+        let mut lab = forwarding_https();
+        // One address opens connections and abandons them, as fast as it
+        // likes: its network holds a quarter of the inbound share...
+        let one: IpAddr = Ipv4Addr::new(198, 51, 100, 66).into();
+        let held = (1024..5120)
+            .filter(|sport| connect(&mut lab, one, *sport))
+            .count();
+        assert_eq!((held, lab.r.active_flows().0), (1024, 1024));
+        // ...which leaves everyone else their way in...
+        let client: IpAddr = Ipv4Addr::new(203, 0, 113, 7).into();
+        assert!(connect(&mut lab, client, 51000));
+        // ...and once the server has had nothing to say on them for 30 s,
+        // what that network opens next replaces what it abandoned.
+        lab.r.poll_step(&mut lab.nics, lab.r.now + 30_000);
+        let replaced = (6000..6100)
+            .filter(|sport| connect(&mut lab, one, *sport))
+            .count();
+        assert!(replaced > 90, "{replaced}");
+        assert_eq!(lab.r.active_flows().0, 1025);
+        // The other client's connection was never touched.
+        lab.rx(
+            0,
+            GATE,
+            tcp_at(client, W4.into(), (51000, 443), 0x18, 78, 901),
+        );
+        assert_eq!(lab.nics[1].tx.len(), 1);
+        lab.r.nat.audit();
+    });
+    // Many networks together do fill the share. Connections just made count
+    // as in use, and none of those gives way. They stop counting when the
+    // server closes them, or has had nothing to say on them for 30 s: then
+    // a newcomer gets in.
+    for server_closes in [true, false] {
+        big(move || {
+            let mut lab = forwarding_https();
+            let bots = (0..8u8).map(|net| IpAddr::from(Ipv4Addr::new(198, 18, net, 9)));
+            let botnet: Vec<_> = bots
+                .flat_map(|bot| (1024..1536).map(move |p| (bot, p)))
+                .collect();
+            assert!(
+                botnet
+                    .iter()
+                    .all(|(bot, sport)| connect(&mut lab, *bot, *sport))
+            );
+            assert_eq!(lab.r.active_flows().0, 4096);
+            let newcomer: IpAddr = Ipv4Addr::new(203, 0, 113, 8).into();
+            assert!(!connect(&mut lab, newcomer, 52000));
+            if server_closes {
+                for (bot, sport) in &botnet {
+                    lab.rx(
+                        1,
+                        HOST,
+                        tcp_at(H4.into(), *bot, (8443, *sport), 0x11, 901, 78),
+                    );
+                }
+                lab.clear();
+            } else {
+                lab.r.poll_step(&mut lab.nics, lab.r.now + 30_000);
+            }
+            assert!(connect(&mut lab, newcomer, 52000));
+            lab.r.nat.audit();
+        });
+    }
+}
+
+#[test]
+fn a_lan_host_is_one_host_however_many_addresses_it_uses() {
+    big(|| {
+        let mut lab = Big::new();
+        let server: IpAddr = Ipv4Addr::new(198, 51, 100, 66).into();
+        // One device sends from 250 addresses to a server that answers
+        // everything, which makes every flow an established one.
+        for n in 0..20_000u32 {
+            let src: IpAddr = Ipv4Addr::new(192, 168, 100, 2 + (n % 250) as u8).into();
+            let dport = 1024 + (n / 250) as u16;
+            lab.rx(1, HOST, udp(src, server, 7000, dport, b"x").unwrap());
+            if let Some(out) = lab.nics[0].tx.pop_front() {
+                let public = inspect(&out).1.src;
+                lab.rx(
+                    0,
+                    GATE,
+                    udp(server, W4.into(), dport, public, b"y").unwrap(),
+                );
+            }
+            lab.clear();
+        }
+        // It holds one host's share, not the table...
+        assert_eq!(lab.r.active_flows().0, 4096);
+        lab.r.nat.audit();
+        // ...and everyone else is unaffected.
+        let other_ip = Ipv4Addr::new(192, 168, 100, 253);
+        let other: Mac = [2, 0, 0, 0, 0, 9];
+        lab.rx(1, other, arp_frame(other, other_ip, L4, None).unwrap());
+        lab.clear();
+        for sport in 20_000..20_200 {
+            lab.rx(1, other, tcp(other_ip.into(), R4.into(), sport, 443, 2));
+        }
+        assert_eq!(lab.nics[0].tx.len(), 200);
+    });
+}
+
+#[test]
+fn ipv6_for_a_lan_never_leaves_by_the_wan_whatever_the_state_of_that_lan() {
+    let lan2: Mac = [2, 0, 0, 0, 0, 5];
+    let peer: Mac = [2, 0, 0, 0, 0, 6];
+    let nas = Ipv6Addr::new(0x2001, 0xdb8, 2, 1, 0, 0, 0, 0x99);
+    let own2 = Ipv6Addr::new(0x2001, 0xdb8, 2, 1, 0, 0, 0, 1);
+    let unused = Ipv6Addr::new(0x2001, 0xdb8, 2, 0xff, 0, 0, 0, 9);
+    let rx = |r: &mut RouterEngine<64>,
+              nics: &mut [MockNic; 3],
+              i: usize,
+              mac: Mac,
+              mut p: PacketBuf| {
+        let dst = ip6(p.bytes(), 38).filter(|a| a.is_multicast());
+        let to = dst.map_or(nics[i].mac, multicast_mac);
+        ethernet(&mut p, mac, to, V6).unwrap();
+        nics[i].rx.push_back(p);
+        r.poll_step(nics, 1000);
+    };
+    // The second LAN has no link, or a node on it holds the router's
+    // address there. Either way the router has no usable address on it.
+    for conflict in [false, true] {
+        let mut nics = [MockNic::new(WAN), MockNic::new(LAN), MockNic::new(lan2)];
+        nics[2].down = !conflict;
+        let mut r = RouterEngine::<64>::new();
+        r.start(config(), &nics, 0).unwrap();
+        r.poll_step(&mut nics, 0);
+        if conflict {
+            let mut na = [0u8; 32];
+            na[0] = 136;
+            na[4] = 0x20;
+            put(&mut na, 8, &own2.octets()).unwrap();
+            put(&mut na, 24, &[2, 1]).unwrap();
+            put(&mut na, 26, &peer).unwrap();
+            let mut claim = frame(own2.into(), NODES.into(), ICMP6, 255, &na).unwrap();
+            ethernet(&mut claim, peer, multicast_mac(NODES), V6).unwrap();
+            nics[2].rx.push_back(claim);
+            r.poll_step(&mut nics, 500);
+        }
+        r.poll_step(&mut nics, 1000);
+        assert_eq!(r.port(2).unwrap().global.ready(), None);
+        rx(&mut r, &mut nics, 0, GATE, ns(link_local(GATE), W6, GATE));
+        rx(&mut r, &mut nics, 1, HOST, ns(H6, L6, HOST));
+        r.rules[0] = Some(Rule {
+            proto: UDP,
+            public: 4500,
+            lan: H6.into(),
+            port: 4500,
+        });
+        for n in &mut nics {
+            n.tx.clear();
+        }
+        // To a host on that LAN, to the router's own address there, and to
+        // a part of the delegated prefix that no LAN uses.
+        for dst in [nas, own2, unused] {
+            let p = udp(H6.into(), dst.into(), 4000, 2049, b"internal").unwrap();
+            rx(&mut r, &mut nics, 1, HOST, p);
+            assert!(nics[0].tx.is_empty(), "{dst} went to the WAN");
+        }
+        assert_eq!(r.active_flows(), (0, 0));
+        // Nor does the WAN speak for any of it, even where a rule lets
+        // the rest of the world in.
+        for src in [nas, unused, R6] {
+            let p = udp(src.into(), H6.into(), 2049, 4500, b"forged").unwrap();
+            rx(&mut r, &mut nics, 0, GATE, p);
+            assert_eq!(nics[1].tx.len(), usize::from(src == R6), "from {src}");
+        }
+    }
+}
+
+#[test]
+fn dhcp6_ignores_an_answer_to_an_exchange_it_has_not_opened() {
+    let mut lab = Lab::start(Config {
+        dhcp6: true,
+        prefix: None,
+        ..config()
+    });
+    // The link-local address has just passed its check. The first SOLICIT
+    // follows with the next timer tick, and no transaction ID exists yet.
+    lab.tick(1000);
+    assert!(!lab.nics[0].tx.iter().any(|p| is_udp(p, 546, 547)));
+    lab.clear();
+    let from = |b: &[u8]| {
+        let (gw, own) = (link_local(GATE), link_local(WAN));
+        udp(gw.into(), own.into(), 547, 546, b).unwrap()
+    };
+    lab.rx(0, from(&dhcp6_msg(2, &[0; 3], 1, EVIL6, 256, 256)));
+    lab.empty();
+    lab.tick(1100);
+    let sol = last_udp(&lab, 546, 547);
+    assert_eq!(sol.bytes()[62], 1);
+    lab.clear();
+    lab.rx(0, from(&dhcp6_msg(2, &[0; 3], 1, EVIL6, 256, 256)));
+    lab.empty();
+    // The exchange it did open is answered as before.
+    let advert = dhcp6_msg(2, &sol.bytes()[63..66], 1, EVIL6, 256, 256);
+    lab.rx(0, from(&advert));
+    assert_eq!(lab.take(0).bytes()[62], 3);
+}
+
+#[test]
+fn echo_replies_are_budgeted_per_port_like_errors() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    // Full-size requests in a third party's name, all within one tick.
+    let mut body = vec![8u8, 0, 0, 0, 0, 1, 0, 1];
+    body.resize(1472, 0x55);
+    let victim: IpAddr = Ipv4Addr::new(203, 0, 113, 9).into();
+    for _ in 0..500 {
+        lab.rx(0, frame(victim, W4.into(), ICMP, 64, &body).unwrap());
+    }
+    assert_eq!(lab.nics[0].tx.len(), 16);
+    body[0] = 128;
+    body.truncate(1408);
+    for _ in 0..500 {
+        lab.rx(0, frame(R6.into(), W6.into(), ICMP6, 64, &body).unwrap());
+    }
+    assert_eq!(
+        lab.nics[0].tx.len(),
+        16,
+        "both families share the port's budget"
+    );
+    // A LAN host's ping is answered all the same, and the WAN again later.
+    lab.rx(1, echo(H4.into(), L4.into(), 7, false));
+    assert_eq!(inspect(&lab.take(1)).1.flags, 0);
+    lab.clear();
+    lab.tick(lab.r.now + 100);
+    lab.rx(0, echo(R4.into(), W4.into(), 7, false));
+    assert_eq!(inspect(&lab.take(0)).1.flags, 0);
 }

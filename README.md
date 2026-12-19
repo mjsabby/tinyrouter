@@ -92,7 +92,8 @@ The upstream router must route the delegated or static prefix here.
 The WAN link is not trusted further than these protocols require:
 
 - Transaction IDs come from boot entropy. DHCPv6 is heard only from a
-  link-local server or relay, on the WAN's link-local address.
+  link-local server or relay, on the WAN's link-local address, and only
+  in answer to an exchange the router has opened.
 - DHCPv4 offers are checked for unusable addresses, subnet masks, gateways
   and lease lifetimes before selecting a server. Selection preserves the
   live fallback until a usable ACK arrives. A renewal is answered at the
@@ -105,6 +106,11 @@ The WAN link is not trusted further than these protocols require:
 - One discovered default router is kept until it expires or withdraws.
   Its advertisements cannot cut the remaining lifetime of the WAN address
   below two hours, and no WAN address is accepted inside a LAN prefix.
+- IPv6 for the delegated or configured prefix never leaves by the WAN,
+  and nothing arriving there is accepted in its name. That covers a LAN
+  /64 whose port has no link or whose router address is not usable yet,
+  one a LAN has just given up, and the part no LAN uses, which is
+  discarded.
 - A duplicate-address conflict is probed again every minute.
 
 Only basic untagged Ethernet, ARP, IPv4/IPv6, ICMP, TCP, UDP and the
@@ -115,18 +121,33 @@ silent; translated return traffic and explicit forwards go to LAN hosts,
 never to a local TCP stack. NAT44 gives a LAN socket one public port across
 peers but restricts replies to active remote endpoints. Both families
 deny new WAN flows by default and check quoted flows in related ICMP
-errors, including path MTU reports. Each family has 16,384 state slots,
-placed by a hash keyed at boot, with bounded probing. New inbound flows
-together, and each LAN host, can hold at most a quarter, and unanswered
-inbound flows expire after 10 seconds. When a share or a probe window is
-full, the least recently active flow that is not established gives way.
-Established flows are never displaced; with only those left, new traffic
-is dropped. A TCP flow is established once the initiator acknowledges the
-responder's SYN and closes when both sides have sent FIN. A SYN after
-closure needs fresh admission and is charged to its new initiator. The
-LAN host is believed about its own connection; a reset or FIN from the WAN
-counts only if its sequence number fits what the LAN host has acknowledged.
-Queues, neighbor caches, unresolved packets and DHCP pools are also bounded.
+errors, including path MTU reports. Echo replies and ICMP errors are each
+limited to 160 a second per ingress port.
+
+Each family has 16,384 state slots, placed by a hash keyed at boot, with
+bounded probing. New inbound flows together can hold at most a quarter of
+them, one remote network (an IPv4 /24 or IPv6 /48) a quarter of that, and
+each LAN host a quarter of the table. A LAN host is counted by its
+Ethernet address, whatever addresses it sends from. Unanswered inbound
+flows expire after 10 seconds. A flow's lifetime runs from the last packet
+of its LAN host: traffic from the WAN is delivered while the flow lives
+but does not prolong it, so a remote peer cannot hold state open by
+itself. When a share or a probe window is full, the least recently active
+flow that is not established gives way. Established flows in use are never
+displaced; with only those left, new traffic is dropped. One whose LAN
+host has been silent for 30 seconds can be reclaimed, but only by a share
+that is spent: the inbound quarter takes any such inbound flow, a remote
+network only one of its own, and a LAN host only one from the same LAN
+address.
+
+A TCP flow is established once the initiator acknowledges the responder's
+SYN, stops counting as established when the LAN host sends FIN, and closes
+when both sides have sent FIN. A closed flow lingers for 30 seconds,
+whoever keeps sending. A SYN after closure needs fresh admission and is
+charged to its new initiator. The LAN host is believed about its own
+connection; a reset or FIN from the WAN counts only if its sequence number
+fits what the LAN host has acknowledged. Queues, neighbor caches,
+unresolved packets and DHCP pools are also bounded.
 
 ## Management
 
@@ -164,22 +185,35 @@ ChaCha20's 96-bit nonce prefixes the wire nonce with the LE32 direction
 the last accepted one. The upper 32 bits are a UEFI NVRAM boot counter;
 the controller increments and verifies it before exiting Boot Services.
 
-The CLI first reserves a nonce using a separate authenticated HELLO
-(version 2). This carries only public metadata, never a command. The
-client sends the reserved all-ones nonce and a fresh 16-byte challenge
-authenticated under `HChaCha20(PSK, challenge)` with domain 2. The router
-returns an issued nonce and its 16-byte boot salt, authenticated together
-with the client challenge under `HChaCha20(PSK, boot_salt)` with domain 3.
-Both tags use empty plaintext. The latter key also protects version 1
-traffic. A fresh boot salt prevents reuse even if NVRAM is cleared. No
-counter file or manual epoch entry is needed. Serialize commands; a newer
-command arriving first invalidates older outstanding nonces. An issued
-nonce lapses after four seconds, so a command held back in transit cannot
-be delivered later. Nonces are issued in a burst of 16 and then 50 per
-second, which keeps a replayed HELLO from using up a boot's supply; the
-CLI repeats its HELLO up to three times, a second apart. Never resume
-an appliance from a memory snapshot; that can roll back both salt and
-counter. This is a project-specific protocol, not an audited standard.
+The CLI first reserves a nonce in two authenticated exchanges (version
+2). They carry only public metadata, never a command, and their tags use
+empty plaintext. The session key is `HChaCha20(PSK, boot_salt)`, and each
+challenge has its own, `HChaCha20(session key, challenge)`.
+
+1. HELLO: the client sends the reserved all-ones nonce and a fresh 16-byte
+   challenge, authenticated under `HChaCha20(PSK, challenge)` with domain 2.
+2. Quote: the router returns its issue counter and its 16-byte boot salt,
+   authenticated together with the challenge under the challenge's key
+   with domain 4. This changes nothing in the router.
+3. Claim: the client returns the quoted counter and its challenge under
+   the challenge's key with domain 2.
+4. Grant: for a claim that names the counter's present value, the router
+   issues the next nonce and returns it with the boot salt, authenticated
+   together with the challenge under the session key with domain 3.
+
+A HELLO says nothing about when it was made and can be replayed for ever,
+but it only earns a quote. Granting moves the counter, so a claim is good
+once, and a replay of either reserves nothing and takes nothing from
+anyone else. The session key also protects version 1 traffic. A fresh boot
+salt prevents reuse even if NVRAM is cleared. No counter file or manual
+epoch entry is needed. Serialize commands; a newer command arriving first
+invalidates older outstanding nonces, and of two CLIs holding the same
+quote one has to ask again. An issued nonce lapses after four seconds, so
+a command held back in transit cannot be delivered later. The CLI starts
+over up to three times, a second apart, when an answer is lost or its
+claim comes second. Never resume an appliance from a memory snapshot; that
+can roll back both salt and counter. This is a project-specific protocol,
+not an audited standard.
 
 ## Verification and hardware bring-up
 
@@ -201,8 +235,9 @@ checks that startup is refused and the machine resets after 30 seconds.
 `cargo xtask test-qemu --features bringup-diag` also checks serial traces.
 
 `cargo test --locked` replays, in `crates/router/src/tests/hardening.rs`,
-each attack an adversarial review found, and runs a short pass of the
-fuzzer in `tests/fuzz.rs`. That fuzzer asserts that WAN input alone never
+each attack an adversarial review found, runs the real CLI against the
+engine over a loopback socket, and runs a short pass of the fuzzer in
+`tests/fuzz.rs`. That fuzzer asserts that WAN input alone never
 creates state or reaches a LAN, that a LAN host receives only what it
 asked for, and that every frame sent is well formed. For a long run:
 
@@ -214,16 +249,22 @@ Failure handling: QEMU exercises the malformed-remapper startup rejection
 and its delayed reset. Physical-machine recovery remains unqualified.
 
 - A panic prints to COM1 and restarts the machine after five seconds.
-- A startup stop (`HALT:`) or a failure before ExitBootServices restarts
-  it after 30 seconds. Control never returns to the boot manager, whose
-  next option could be a network boot on the WAN. Disable network boot in
-  firmware setup all the same.
+- A startup stop (`HALT:`) or a failure before or in ExitBootServices
+  restarts it after 30 seconds. Control never returns to the boot manager,
+  whose next option could be a network boot on the WAN. Disable network
+  boot in firmware setup all the same.
+- The UEFI watchdog stays armed, at two minutes, until just before
+  ExitBootServices. A firmware call that never returns during startup
+  therefore ends in a restart as well.
 - A restart tries the ACPI reset register, port 0xCF9, the keyboard
   controller, UEFI ResetSystem and finally a triple fault.
 - A port whose controller fails to restart is retried every 5 to 60
-  seconds instead of staying offline.
-- There is still no hardware watchdog and no exception handler of its
-  own. A hang or a CPU exception is not recovered.
+  seconds instead of staying offline. A link that keeps dropping with
+  frames queued gets its restarts at the same intervals, and the port
+  stays down in between: each restart holds up every port while it runs.
+- Once the router runs there is still no hardware watchdog and no
+  exception handler of its own. A hang or a CPU exception is not
+  recovered.
 
 1. Use a spare isolated machine with x86-64 UEFI, stable TSC, COM1 and
    two supported NICs. Confirm identity-mapped coherent DMA below 4 GiB,
