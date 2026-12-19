@@ -220,8 +220,8 @@ struct Options4 {
     server: Option<Ipv4Addr>,
     requested: Option<Ipv4Addr>,
     gateway: Option<Ipv4Addr>,
-    mask: Option<u32>,
-    life: u32,
+    prefix: Option<u8>,
+    life: Option<u32>,
     t1: u32,
     t2: u32,
 }
@@ -239,10 +239,16 @@ fn options4(mut b: &[u8]) -> Option<Options4> {
         let (&size, rest) = b.split_first()?;
         let (value, rest) = rest.split_at_checked(usize::from(size))?;
         match kind {
-            1 => options.mask = Some(long(value, 0)?),
+            1 => {
+                let mask = long(value, 0)?;
+                if mask.count_ones() != mask.leading_ones() {
+                    return None;
+                }
+                options.prefix = Some(mask.leading_ones() as u8);
+            }
             3 => options.gateway = Some(ip4(value, 0)?),
             50 => options.requested = Some(ip4(value, 0)?),
-            51 => options.life = long(value, 0)?,
+            51 => options.life = Some(long(value, 0)?),
             53 => options.msg = *value.first()?,
             54 => options.server = Some(ip4(value, 0)?),
             58 => options.t1 = long(value, 0)?,
@@ -464,7 +470,11 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         }
         let yi = ip4(b, 16)?;
         match (c.four.phase, opts.msg) {
-            (Phase::Discover, 2) if unicast4(yi) => {
+            (Phase::Discover, 2) => {
+                if opts.life.is_some_and(|life| life < 4) {
+                    return None;
+                }
+                self.r.validate_wan4(yi, opts.prefix, opts.gateway)?;
                 self.r.clients.server = server;
                 self.r.clients.offer = yi;
                 self.r.clients.four.change(Phase::Request, now);
@@ -485,11 +495,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                     }
                     held
                 };
-                let len = if let Some(mask) = opts.mask {
-                    if mask.count_ones() != mask.leading_ones() {
-                        return None;
-                    }
-                    mask.leading_ones() as u8
+                let len = if let Some(len) = opts.prefix {
+                    len
                 } else if initial {
                     return None;
                 } else {
@@ -500,10 +507,11 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 } else {
                     opts.gateway.or(self.r.gw4)?
                 };
-                if opts.life < 4 {
+                let life = opts.life?;
+                if life < 4 {
                     return None;
                 }
-                let life = opts.life.min(MAX_LEASE);
+                let life = life.min(MAX_LEASE);
                 self.r.set_wan4(Some((addr, len, gateway)))?;
                 self.r.clients.server = server;
                 let timer = &mut self.r.clients.four;

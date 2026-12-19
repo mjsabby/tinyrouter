@@ -143,14 +143,6 @@ impl Entry {
     /// counts only where it agrees with numbers the LAN host itself sent.
     fn track(&mut self, seg: Segment, outbound: bool) {
         let f = seg.flags;
-        if matches!(self.state, State::Closing) && f & 0x17 == 2 {
-            // A new connection on a closed 4-tuple starts over.
-            self.state = State::Syn {
-                from_lan: outbound,
-                answered: false,
-            };
-            (self.lan_fin, self.wan_fin, self.lan_ack) = (false, false, None);
-        }
         let acks_syn = seg.ack.wrapping_sub(self.lan_isn) < ACK_WINDOW;
         let reset = if outbound {
             if f & 2 != 0 {
@@ -421,7 +413,18 @@ impl<const N: usize, const M: usize> Table<N, M> {
         outbound: bool,
         create: Option<u16>,
     ) -> Option<u16> {
-        let found = self.find(key, now);
+        let mut found = self.find(key, now);
+        if let Some((i, true)) = found
+            && key.proto == TCP
+            && seg.flags & 0x17 == 2
+            && matches!(self.slots.get(i)?.as_ref()?.state, State::Closing)
+        {
+            // A new connection needs its own authorization and accounting.
+            // Return-only traffic must not reopen an old outbound pinhole.
+            create?;
+            self.retire(i);
+            found = Some((i, false));
+        }
         let i = if let Some((i, true)) = found {
             i
         } else {

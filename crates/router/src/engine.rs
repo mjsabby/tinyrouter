@@ -323,12 +323,24 @@ impl<const N: usize> RouterEngine<N> {
         self.links().iter().skip(1).any(|p| p.subnet(ip))
     }
 
-    pub(crate) fn set_wan4(&mut self, wan: Option<(Ipv4Addr, u8, Ipv4Addr)>) -> Option<()> {
-        if let Some((a, len, g)) = wan
+    /// Validate the information available in an offer without changing the
+    /// live address, routes, flows or neighbor cache. An ACK supplies it all.
+    pub(crate) fn validate_wan4(
+        &self,
+        a: Ipv4Addr,
+        len: Option<u8>,
+        gateway: Option<Ipv4Addr>,
+    ) -> Option<()> {
+        if !unicast4(a)
+            || self.lan_subnet(a.into())
+            || gateway.is_some_and(|g| !unicast4(g) || g == a || self.lan_subnet(g.into()))
+        {
+            return None;
+        }
+        if let Some(len) = len
             && (!(1..=31).contains(&len)
                 || !host4(a, len, a)
-                || !host4(a, len, g)
-                || g == a
+                || gateway.is_some_and(|g| !host4(a, len, g))
                 || self
                     .links()
                     .iter()
@@ -337,6 +349,13 @@ impl<const N: usize> RouterEngine<N> {
                     .any(|(lan, l)| prefix4(lan, a, l.min(len))))
         {
             return None;
+        }
+        Some(())
+    }
+
+    pub(crate) fn set_wan4(&mut self, wan: Option<(Ipv4Addr, u8, Ipv4Addr)>) -> Option<()> {
+        if let Some((a, len, g)) = wan {
+            self.validate_wan4(a, Some(len), Some(g))?;
         }
         let new = wan.map(|(a, l, _)| (a, l));
         let gw = wan.map(|(_, _, g)| g);

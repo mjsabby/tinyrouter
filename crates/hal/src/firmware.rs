@@ -1,4 +1,4 @@
-use crate::acpi::{Map, Topology};
+use crate::acpi::Map;
 use crate::pci::Bus;
 use crate::{clock, serial, serialln};
 use core::arch::asm;
@@ -349,16 +349,10 @@ fn prepare(
         .ok_or(INVALID_PARAMETER)?;
     let mut scratch = bs.pages(MAP_SIZE)?;
     let (map, _) = bs.map(&mut scratch)?;
-    let topology = map.discover(rsdp).unwrap_or_else(|| {
-        serialln!("ACPI tables unreadable: legacy PCI, DMA remapping state unknown");
-        Topology {
-            pci: Bus::legacy(),
-            pm: None,
-            hpet: None,
-            reset: None,
-            remappers: Default::default(),
-        }
-    });
+    let topology = map.discover(rsdp).ok_or_else(|| {
+        serialln!("ACPI tables unreadable: DMA remapping state unknown");
+        INVALID_PARAMETER
+    })?;
     if let Some((port, value)) = topology.reset {
         let register = 1 << 31 | u32::from(port) << 8 | u32::from(value);
         crate::ACPI_RESET.store(register, Ordering::Relaxed);
@@ -386,8 +380,11 @@ fn prepare(
                 // SAFETY: Boot Services have exited; do not inherit interrupt delivery.
                 unsafe { asm!("cli", "cld", options(nostack)) }
                 if !topology.remappers.direct_dma() {
-                    serialln!("HALT: active or invalid DMAR/IVRS; direct DMA unavailable");
-                    crate::halt();
+                    serialln!(
+                        "HALT: active or invalid DMAR/IVRS; direct DMA unavailable; restarting in 30 s"
+                    );
+                    clock::Instant::delay_ms(30_000);
+                    crate::reset();
                 }
                 // SAFETY: No more firmware calls. Keep the firmware's flat page tables
                 // and old stack (containing Platform) reserved. Switch to our aligned

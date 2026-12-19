@@ -129,16 +129,17 @@ impl Map<'_> {
         if get::<8>(r, 0)? != *b"RSD PTR " || !valid(r) {
             return None;
         }
-        let (root, stride) = if *r.get(15)? >= 2 {
+        let (root, stride, signature) = if *r.get(15)? >= 2 {
             let r = self.region(rsdp, 36)?;
             if !valid(r) {
                 return None;
             }
-            (self.table(u64_at(r, 24)?)?, 8)
+            (self.table(u64_at(r, 24)?)?, 8, b"XSDT")
         } else {
-            (self.table(u64::from(u32_at(r, 16)?))?, 4)
+            (self.table(u64::from(u32_at(r, 16)?))?, 4, b"RSDT")
         };
-        if !matches!(root.get(..4)?, b"XSDT" | b"RSDT") {
+        let entries = root.get(36..)?;
+        if root.get(..4)? != signature || !entries.len().is_multiple_of(stride) {
             return None;
         }
         let mut topology = Topology {
@@ -148,21 +149,16 @@ impl Map<'_> {
             reset: None,
             remappers: Remappers::default(),
         };
-        for address in root.get(36..)?.chunks_exact(stride) {
+        for address in entries.chunks_exact(stride) {
             let a = if stride == 8 {
                 u64_at(address, 0)?
             } else {
                 u64::from(u32_at(address, 0)?)
             };
             let Some(b) = self.table(a) else {
-                // A remapping table that fails its length or checksum leaves
-                // the state of the IOMMU unknown: treat it as active.
-                if self
-                    .region(a, 4)
-                    .is_some_and(|sig| matches!(sig, b"DMAR" | b"IVRS"))
-                {
-                    topology.remappers.invalid = true;
-                }
+                // An unreadable or corrupt table can hide a remapper. Only a
+                // complete, validated walk can establish that none is present.
+                topology.remappers.invalid = true;
                 continue;
             };
             match b.get(..4)? {
@@ -206,3 +202,11 @@ impl Map<'_> {
         Some(topology)
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::unwrap_used
+)]
+mod tests;

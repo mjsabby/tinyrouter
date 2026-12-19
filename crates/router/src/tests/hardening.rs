@@ -58,6 +58,25 @@ fn bootreply(xid: u32, yi: Ipv4Addr, opts: &[u8]) -> Vec<u8> {
     b
 }
 
+fn dhcp4_options(
+    kind: u8,
+    server: Ipv4Addr,
+    mask: Option<u32>,
+    gateway: Option<Ipv4Addr>,
+    life: Option<u32>,
+) -> Vec<u8> {
+    let mut b = vec![53, 1, kind, 54, 4];
+    b.extend_from_slice(&server.octets());
+    for (tag, value) in [(1, mask), (3, gateway.map(Ipv4Addr::to_bits)), (51, life)] {
+        if let Some(value) = value {
+            b.extend_from_slice(&[tag, 4]);
+            b.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+    b.push(255);
+    b
+}
+
 /// ADVERTISE (2) or REPLY (7) delegating `prefix`/64 with the given T1 and lifetimes.
 fn dhcp6_msg(
     kind: u8,
@@ -285,8 +304,105 @@ fn dhcp4_renewal_is_answered_at_the_lease_and_cannot_move_it() {
     assert_eq!(lab.r.port(0).unwrap().v4, None, "neither renewed the lease");
 }
 
-fn handshake(lab: &mut Lab, isn: u32) -> u16 {
-    let (h, r, w): (IpAddr, IpAddr, IpAddr) = (H4.into(), R4.into(), W4.into());
+#[test]
+fn unusable_dhcp4_offers_do_not_block_a_valid_server() {
+    let mut lab = Lab::start(Config {
+        wan: None,
+        dhcp4: true,
+        ..config()
+    });
+    let xid = long(last_udp(&lab, 68, 67).bytes(), 46).unwrap();
+    let all: IpAddr = Ipv4Addr::BROADCAST.into();
+    let rogue = Ipv4Addr::new(203, 0, 113, 1);
+    lab.clear();
+    for (addr, mask, gateway, life) in [
+        (H4, None, None, None),
+        (H4, Some(0xffff_ff00), Some(L4), Some(3600)),
+        (W4, Some(0xff00_ff00), Some(G4), Some(3600)),
+        (W4, Some(0), Some(G4), Some(3600)),
+        (W4, Some(u32::MAX), Some(G4), Some(3600)),
+        (W4, Some(0x8000_0000), Some(G4), Some(3600)),
+        (
+            Ipv4Addr::new(192, 0, 2, 0),
+            Some(0xffff_ff00),
+            Some(G4),
+            Some(3600),
+        ),
+        (
+            Ipv4Addr::new(192, 0, 2, 255),
+            Some(0xffff_ff00),
+            Some(G4),
+            Some(3600),
+        ),
+        (W4, Some(0xffff_ff00), Some(W4), Some(3600)),
+        (W4, Some(0xffff_ff00), Some(rogue), Some(3600)),
+        (W4, None, Some(L4), None),
+        (W4, Some(0xffff_ff00), Some(G4), Some(0)),
+        (W4, Some(0xffff_ff00), Some(G4), Some(3)),
+    ] {
+        let options = dhcp4_options(2, rogue, mask, gateway, life);
+        lab.rx(
+            0,
+            udp(G4.into(), all, 67, 68, &bootreply(xid, addr, &options)).unwrap(),
+        );
+        lab.empty();
+        assert_eq!(lab.r.port(0).unwrap().v4, None);
+        assert_eq!(lab.r.gw4, None);
+    }
+
+    // An offer may leave configuration options for the ACK. It is still
+    // selectable when the information it does contain is usable.
+    let options = dhcp4_options(2, G4, None, None, None);
+    lab.rx(
+        0,
+        udp(G4.into(), all, 67, 68, &bootreply(xid, W4, &options)).unwrap(),
+    );
+    let request = lab.take(0);
+    assert_eq!(request.bytes()[284], 3);
+    assert_eq!(ip4(request.bytes(), 304), Some(W4));
+    assert_eq!(lab.r.port(0).unwrap().v4, None);
+    let options = dhcp4_options(5, G4, Some(0xffff_ff00), Some(G4), Some(3600));
+    lab.rx(
+        0,
+        udp(G4.into(), all, 67, 68, &bootreply(xid, W4, &options)).unwrap(),
+    );
+    assert_eq!(lab.r.port(0).unwrap().v4, Some((W4, 24)));
+    assert_eq!(lab.r.gw4, Some(G4));
+}
+
+#[test]
+fn selecting_a_dhcp4_offer_preserves_live_fallback_state() {
+    let mut lab = Lab::start(Config {
+        dhcp4: true,
+        ..config()
+    });
+    lab.tick(1000);
+    let xid = long(last_udp(&lab, 68, 67).bytes(), 46).unwrap();
+    lab.neighbors();
+    lab.rx(1, udp(H4.into(), R4.into(), 40000, 53, b"query").unwrap());
+    lab.take(0);
+    assert_eq!(lab.r.active_flows(), (1, 0));
+    let server = Ipv4Addr::new(203, 0, 113, 1);
+    let addr = Ipv4Addr::new(203, 0, 113, 2);
+    let options = dhcp4_options(2, server, Some(0xffff_ff00), Some(server), Some(3600));
+    lab.rx(
+        0,
+        udp(
+            G4.into(),
+            Ipv4Addr::BROADCAST.into(),
+            67,
+            68,
+            &bootreply(xid, addr, &options),
+        )
+        .unwrap(),
+    );
+    assert_eq!(lab.take(0).bytes()[284], 3);
+    assert_eq!(lab.r.port(0).unwrap().v4, Some((W4, 24)));
+    assert_eq!(lab.r.gw4, Some(G4));
+    assert_eq!(lab.r.active_flows(), (1, 0));
+}
+
+fn handshake_between(lab: &mut Lab, h: IpAddr, r: IpAddr, w: IpAddr, isn: u32) -> u16 {
     lab.rx(1, tcp_at(h, r, (40000, 443), 2, isn, 0));
     let mapped = inspect(&lab.take(0)).1.src;
     lab.rx(0, tcp_at(r, w, (443, mapped), 0x12, 5000, isn + 1));
@@ -294,6 +410,123 @@ fn handshake(lab: &mut Lab, isn: u32) -> u16 {
     lab.rx(1, tcp_at(h, r, (40000, 443), 0x10, isn + 1, 5001));
     lab.take(0);
     mapped
+}
+
+fn handshake(lab: &mut Lab, isn: u32) -> u16 {
+    handshake_between(lab, H4.into(), R4.into(), W4.into(), isn)
+}
+
+#[test]
+fn wan_cannot_reopen_or_refresh_a_closed_outbound_tcp_tuple() {
+    for (h, r, w) in [
+        (IpAddr::V4(H4), IpAddr::V4(R4), IpAddr::V4(W4)),
+        (IpAddr::V6(H6), IpAddr::V6(R6), IpAddr::V6(H6)),
+    ] {
+        for reset in [true, false] {
+            let mut lab = Lab::new();
+            lab.neighbors();
+            let mapped = handshake_between(&mut lab, h, r, w, 1000);
+            lab.rx(
+                1,
+                tcp_at(
+                    h,
+                    r,
+                    (40000, 443),
+                    if reset { 0x14 } else { 0x11 },
+                    1001,
+                    5001,
+                ),
+            );
+            lab.take(0);
+            if !reset {
+                lab.rx(0, tcp_at(r, w, (443, mapped), 0x11, 5001, 1002));
+                lab.take(1);
+            }
+            let closed = lab.r.now;
+            lab.tick(closed + 5000);
+            lab.neighbors();
+            lab.rx(0, tcp_at(r, w, (443, mapped), 2, 9000, 0));
+            lab.empty();
+            assert!(lab.r.rules.iter().all(Option::is_none));
+            // Rejection did not replace or refresh the closing entry.
+            lab.tick(closed + 30_001);
+            lab.neighbors();
+            lab.rx(0, tcp_at(r, w, (443, mapped), 2, 9000, 0));
+            lab.empty();
+            assert_eq!(lab.r.active_flows(), (0, 0));
+            lab.r.nat.audit();
+            lab.r.fw.audit();
+        }
+    }
+}
+
+#[test]
+fn reopening_a_tcp_tuple_reassigns_its_quota() {
+    let key = Key {
+        proto: TCP,
+        lan: H6.into(),
+        port: 40000,
+        remote: R6.into(),
+        service: 443,
+    };
+    for originally_inbound in [false, true] {
+        // One inbound slot: changing direction must release the old owner's
+        // share and charge the new one through normal admission.
+        let mut flows = Table::<4>::new();
+        flows
+            .admit(key, 0, flags(2), !originally_inbound, Some(0))
+            .unwrap();
+        flows.admit(key, 1, flags(4), true, None).unwrap();
+        flows
+            .admit(key, 2, flags(2), originally_inbound, Some(0))
+            .unwrap();
+        if !originally_inbound {
+            assert!(
+                !flows.contains(key, 10_002),
+                "an unanswered inbound opener expires in 10 s"
+            );
+        }
+        flows.audit();
+        let other = Key { port: 40001, ..key };
+        flows.admit(other, 3, flags(2), false, Some(0)).unwrap();
+        assert_eq!(flows.contains(key, 3), originally_inbound);
+        assert!(flows.contains(other, 3));
+        flows.audit();
+    }
+}
+
+#[test]
+fn a_current_rule_can_reopen_a_closed_tcp_tuple() {
+    for (h, r, w, public) in [
+        (IpAddr::V4(H4), IpAddr::V4(R4), IpAddr::V4(W4), 8443),
+        (IpAddr::V6(H6), IpAddr::V6(R6), IpAddr::V6(H6), 40000),
+    ] {
+        let mut lab = Lab::new();
+        lab.neighbors();
+        handshake_between(&mut lab, h, r, w, 1000);
+        lab.rx(1, tcp_at(h, r, (40000, 443), 0x14, 1001, 5001));
+        lab.take(0);
+        lab.r.rules[0] = Some(Rule {
+            proto: TCP,
+            public,
+            lan: h,
+            port: 40000,
+        });
+
+        lab.rx(0, tcp_at(r, w, (443, public), 2, 9000, 0));
+        let syn = lab.take(1);
+        assert_eq!((inspect(&syn).0.dst, inspect(&syn).1.dst), (h, 40000));
+        lab.rx(1, tcp_at(h, r, (40000, 443), 0x12, 7000, 9001));
+        assert_eq!(inspect(&lab.take(0)).1.src, public);
+        lab.rx(0, tcp_at(r, w, (443, public), 0x10, 9001, 7001));
+        lab.take(1);
+        lab.tick(lab.r.now + 31_000);
+        lab.neighbors();
+        lab.rx(0, tcp_at(r, w, (443, public), 0x18, 9001, 7001));
+        assert_eq!(inspect(&lab.take(1)).1.dst, 40000);
+        lab.r.nat.audit();
+        lab.r.fw.audit();
+    }
 }
 
 #[test]
