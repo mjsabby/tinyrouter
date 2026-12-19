@@ -247,20 +247,24 @@ def management(lan, root, epoch, client, dst, cmd):
         args = [TARGET / "debug/mgmt-cli", root / "mgmt.key",
                 f"127.0.0.1:{bridge.getsockname()[1]}", cmd]
         with subprocess.Popen(args, stdout=subprocess.PIPE) as cli:
-            for version in [2, 1]:
+            # A HELLO for a quote and the claim for a nonce (both version 2),
+            # then the command (version 1). The router answers every one of
+            # them. The CLI starts over when an answer is slow to arrive.
+            versions = []
+            while versions[-1:] != [1]:
                 data, peer = bridge.recvfrom(1500)
-                while version == 1 and data[0] == 2:
-                    # The CLI repeats its HELLO when a grant is slow to arrive.
-                    data, peer = bridge.recvfrom(1500)
-                assert data[0] == version
-                if version == 1:
+                versions.append(data[0])
+                if data[0] == 1:
                     assert len(data) == 25 + len(cmd.encode())
                     assert int.from_bytes(data[5:9], "little") == int(epoch)
+                else:
+                    assert data[0] == 2 and len(data) == 41
                 lan.ip(client, dst, 17, pack("!HHHH", 42000, 51800, 8 + len(data), 0) + data)
                 reply = lan.recv_ip(dst, client, 17, 64)
                 assert unpack("!HH", reply[:4]) == (51800, 42000)
                 bridge.sendto(b"stray", peer)
                 bridge.sendto(reply[8:], peer)
+            assert versions[:2] == [2, 2], versions
             output, _ = cli.communicate(timeout=4)
             assert cli.returncode == 0
             return output, data

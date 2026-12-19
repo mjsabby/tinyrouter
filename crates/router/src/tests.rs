@@ -40,6 +40,7 @@ fn config() -> Config {
 struct MockNic {
     mac: Mac,
     mtu: u16,
+    down: bool,
     full: bool,
     rx: VecDeque<PacketBuf>,
     rx_pending: bool,
@@ -52,6 +53,7 @@ impl MockNic {
         Self {
             mac,
             mtu: 1500,
+            down: false,
             full: false,
             rx: VecDeque::new(),
             rx_pending: false,
@@ -69,7 +71,7 @@ impl NicDriver for MockNic {
         self.mtu
     }
     fn link_up(&self) -> bool {
-        true
+        !self.down
     }
     fn reclaim_tx(&mut self) {}
     fn try_rx(&mut self) -> Option<PacketBuf> {
@@ -156,16 +158,22 @@ impl Lab {
         self.clear();
     }
 
+    /// The CLI's handshake: HELLO for a quote, then the claim for a nonce.
     fn issue(&mut self, seq: u64) -> [u8; 32] {
         let challenge = u128::from(seq).to_le_bytes();
-        let msg = mgmt::hello(&[42; 32], &challenge);
-        self.rx(
-            1,
-            udp(H4.into(), L4.into(), 17000, MANAGEMENT_PORT, &msg).unwrap(),
-        );
-        let reply = self.take(1);
-        inspect(&reply);
-        let (key, n) = mgmt::session(&[42; 32], &challenge, &reply.bytes()[42..]).unwrap();
+        let exchange = |lab: &mut Self, msg: &[u8]| {
+            lab.rx(
+                1,
+                udp(H4.into(), L4.into(), 17000, MANAGEMENT_PORT, msg).unwrap(),
+            );
+            let reply = lab.take(1);
+            inspect(&reply);
+            reply.bytes()[42..].to_vec()
+        };
+        let quote = exchange(self, &mgmt::hello(&[42; 32], &challenge));
+        let claim = mgmt::claim(&[42; 32], &challenge, &quote).unwrap();
+        let grant = exchange(self, &claim);
+        let (key, n) = mgmt::session(&[42; 32], &challenge, &grant).unwrap();
         assert_eq!(n, seq);
         key
     }
@@ -602,7 +610,9 @@ fn nat_port_is_endpoint_independent_but_filtering_is_not() {
         );
         assert_eq!(inspect(&lab.take(1)).1.dst, 4040);
     }
-    // Only the valid reply may refresh its peer, even on a shared port.
+    // A reply is delivered for as long as the LAN host's own packets keep
+    // the flow alive. It does not add to that, undeliverable or valid: a
+    // peer cannot hold a mapping open by itself, even on a shared port.
     lab.tick(120_000);
     lab.neighbors();
     let reply = udp(R4.into(), W4.into(), 53, port, b"expired TTL").unwrap();
@@ -611,11 +621,16 @@ fn nat_port_is_endpoint_independent_but_filtering_is_not() {
         frame(R4.into(), W4.into(), UDP, 1, &reply.bytes()[34..]).unwrap(),
     );
     assert_eq!(inspect(&lab.take(0)).1.flags, 11);
-    lab.rx(0, udp(G4.into(), W4.into(), 123, port, b"fresh").unwrap());
+    lab.rx(0, udp(G4.into(), W4.into(), 123, port, b"valid").unwrap());
     assert_eq!(inspect(&lab.take(1)).1.dst, 4040);
     lab.tick(121_001);
-    assert_eq!(lab.r.active_flows(), (1, 0));
-    lab.rx(0, udp(R4.into(), W4.into(), 53, port, b"late").unwrap());
+    assert_eq!(lab.r.active_flows(), (0, 0));
+    for (remote, service) in peers {
+        lab.rx(
+            0,
+            udp(remote.into(), W4.into(), service, port, b"late").unwrap(),
+        );
+    }
     lab.empty();
 }
 
@@ -630,7 +645,7 @@ fn a_saved_return_slot_cannot_refresh_another_peer_or_an_expired_flow() {
         service: 53,
     };
     let seg = Segment::default();
-    let port = nat.admit(key, 0, seg, true, Some(0)).unwrap();
+    let port = nat.admit(key, 0, seg, Some(HOST), Some(0)).unwrap();
     let reply = Key {
         lan: W4.into(),
         port,
@@ -641,7 +656,7 @@ fn a_saved_return_slot_cannot_refresh_another_peer_or_an_expired_flow() {
         service: 123,
         ..key
     };
-    assert_eq!(nat.admit(next, 2, seg, true, Some(0)), Some(port));
+    assert_eq!(nat.admit(next, 2, seg, Some(HOST), Some(0)), Some(port));
     assert_eq!(nat.admit_inbound(old, 3, seg), None);
     let current = nat
         .reverse(
@@ -725,25 +740,25 @@ fn unanswered_forwards_expire_and_cannot_use_all_outbound_slots() {
         service: 1,
         proto: UDP,
     };
-    t.admit(key, 0, quiet, false, Some(0)).unwrap();
-    t.admit(key, 9000, quiet, false, None).unwrap();
+    t.admit(key, 0, quiet, None, Some(0)).unwrap();
+    t.admit(key, 9000, quiet, None, None).unwrap();
     key.service = 2;
-    t.admit(key, 9000, quiet, false, Some(0)).unwrap();
-    t.admit(key, 9001, quiet, true, Some(0)).unwrap();
+    t.admit(key, 9000, quiet, None, Some(0)).unwrap();
+    t.admit(key, 9001, quiet, Some(HOST), Some(0)).unwrap();
     // The inbound quarter is spent. A third opener does not get a third
     // slot: it takes the place of the one that was never answered.
     key.service = 3;
-    t.admit(key, 9002, quiet, false, Some(0)).unwrap();
+    t.admit(key, 9002, quiet, None, Some(0)).unwrap();
     assert!(!t.contains(Key { service: 1, ..key }, 9002));
     assert!(t.contains(Key { service: 2, ..key }, 9002));
     assert_eq!(t.active(9002), 2);
     key.port = 1234;
-    t.admit(key, 9002, quiet, true, Some(0)).unwrap();
+    t.admit(key, 9002, quiet, Some(HOST), Some(0)).unwrap();
     t.sweep(19_002);
     assert_eq!(t.active(19_002), 2);
     key.port = 53;
     key.service = 4;
-    t.admit(key, 19_003, quiet, false, Some(0)).unwrap();
+    t.admit(key, 19_003, quiet, None, Some(0)).unwrap();
     assert_eq!(t.active(19_003), 3);
 }
 
@@ -1112,7 +1127,19 @@ fn session_binding_survives_epoch_rollback_and_rejects_unsolicited_nonces() {
     lab.empty();
     lab.rx(1, packet(&hello));
     let reply = lab.take(1);
+    let quote = &reply.bytes()[42..];
+    assert!(mgmt::session(&[42; 32], &[4; 16], quote).is_none());
+    assert!(mgmt::claim(&[42; 32], &[6; 16], quote).is_none());
+    assert!(mgmt::claim(&[43; 32], &[4; 16], quote).is_none());
+    let claim = mgmt::claim(&[42; 32], &[4; 16], quote).unwrap();
+    let mut bad = claim;
+    bad[1] ^= 1;
+    lab.rx(1, packet(&bad));
+    lab.empty();
+    lab.rx(1, packet(&claim));
+    let reply = lab.take(1);
     let response = &reply.bytes()[42..];
+    assert!(mgmt::claim(&[42; 32], &[4; 16], response).is_none());
     assert!(mgmt::session(&[42; 32], &[6; 16], response).is_none());
     let (fresh, seq) = mgmt::session(&[42; 32], &[4; 16], response).unwrap();
     assert_eq!(seq, EPOCH + 1);
@@ -1175,18 +1202,18 @@ fn tcp_phases_tombstones_and_saturation() {
         proto: TCP,
     };
     let establish = |flows: &mut Table<2>, k: Key, t: u64| {
-        flows.admit(k, t, flags(2), true, Some(0))?;
-        flows.admit(k, t + 1, flags(0x12), false, None)?;
-        flows.admit(k, t + 2, flags(16), true, None)
+        flows.admit(k, t, flags(2), Some(HOST), Some(0))?;
+        flows.admit(k, t + 1, flags(0x12), None, None)?;
+        flows.admit(k, t + 2, flags(16), Some(HOST), None)
     };
-    assert_eq!(flows.admit(k, 0, flags(16), true, Some(0)), None);
+    assert_eq!(flows.admit(k, 0, flags(16), Some(HOST), Some(0)), None);
     establish(&mut flows, k, 0).unwrap();
     assert!(flows.contains(k, 3_600_001));
     assert!(!flows.contains(k, 3_600_002));
     // One side closing does not end the flow. Both do.
-    flows.admit(k, 3, flags(0x11), true, None).unwrap();
+    flows.admit(k, 3, flags(0x11), Some(HOST), None).unwrap();
     assert!(flows.contains(k, 30_004));
-    flows.admit(k, 4, flags(0x11), false, None).unwrap();
+    flows.admit(k, 4, flags(0x11), None, None).unwrap();
     assert!(flows.contains(k, 30_003) && !flows.contains(k, 30_004));
     let first = k;
     k.port += 1;
@@ -1198,9 +1225,11 @@ fn tcp_phases_tombstones_and_saturation() {
     establish(&mut flows, k, 8).unwrap();
     assert!(!flows.contains(first, 8) && flows.contains(second, 8));
     k.port += 1;
-    assert!(flows.admit(k, 11, flags(2), true, Some(0)).is_none());
+    assert!(flows.admit(k, 11, flags(2), Some(HOST), Some(0)).is_none());
     // An idle flow's slot is reused once it has expired.
-    flows.admit(k, 3_600_008, flags(2), true, Some(0)).unwrap();
+    flows
+        .admit(k, 3_600_008, flags(2), Some(HOST), Some(0))
+        .unwrap();
     assert!(!flows.contains(second, 3_600_008));
     k.port -= 1;
     assert!(flows.contains(k, 3_600_008));

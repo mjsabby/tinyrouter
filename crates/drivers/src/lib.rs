@@ -45,14 +45,47 @@ pub struct Nic {
     rings: Rings,
     stalled: Option<u64>,
     offline: bool,
-    /// When to try bringing an offline port back, and the wait after that.
-    retry_at: u64,
-    backoff: u64,
+    pace: Pace,
 }
 
 const RETRY_FIRST: u64 = 5000;
 const RETRY_SLOWEST: u64 = 60_000;
 const TX_FREE_THRESHOLD: usize = 32;
+
+/// When a controller may next be restarted, and the wait after that. A
+/// restart holds up forwarding on every port while it runs, so a controller
+/// that keeps failing, or a link that keeps dropping with frames queued,
+/// gets one at growing intervals instead of one each time.
+struct Pace {
+    at: u64,
+    wait: u64,
+}
+
+impl Pace {
+    const fn new() -> Self {
+        Self {
+            at: 0,
+            wait: RETRY_FIRST,
+        }
+    }
+
+    /// Whether a restart may run now. If so, the next one waits longer.
+    fn take(&mut self, now: u64) -> bool {
+        if now < self.at {
+            return false;
+        }
+        self.at = now.saturating_add(self.wait);
+        self.wait = self.wait.saturating_mul(2).min(RETRY_SLOWEST);
+        true
+    }
+
+    /// A port that has needed none for a while starts over.
+    fn settle(&mut self, now: u64) {
+        if now.saturating_sub(self.at) >= RETRY_SLOWEST {
+            self.wait = RETRY_FIRST;
+        }
+    }
+}
 
 /// Something worth knowing during bring-up that does not stop a restart.
 fn note(_message: &str) {
@@ -81,8 +114,7 @@ impl Nic {
             mac: [0; 6],
             stalled: None,
             offline: true,
-            retry_at: 0,
-            backoff: RETRY_FIRST,
+            pace: Pace::new(),
         };
         nic.restart()?;
         Ok(nic)
@@ -170,15 +202,10 @@ impl NicDriver for Nic {
         if self.offline {
             // A failed restart is tried again, at growing intervals, rather
             // than leaving the port dead until someone power-cycles the box.
-            if now >= self.retry_at {
+            if self.pace.take(now) {
                 match self.restart() {
-                    Ok(()) => {
-                        self.backoff = RETRY_FIRST;
-                        hal::serialln!("port {:02x?} back online", self.mac);
-                    }
+                    Ok(()) => hal::serialln!("port {:02x?} back online", self.mac),
                     Err(reason) => {
-                        self.retry_at = now.saturating_add(self.backoff);
-                        self.backoff = self.backoff.saturating_mul(2).min(RETRY_SLOWEST);
                         hal::serialln!("port {:02x?} still offline: {reason}", self.mac);
                     }
                 }
@@ -192,18 +219,24 @@ impl NicDriver for Nic {
         let up = self.link_up();
         if self.rings.clean == self.rings.tail {
             self.stalled = None;
+            self.pace.settle(now);
             return up;
         }
         if up && now.saturating_sub(*self.stalled.get_or_insert(now)) < 2000 {
             return true;
         }
         // Some controllers never complete outstanding TX after carrier loss.
-        // Reset the controller before reusing descriptors; report down for
-        // one sample so the router also invalidates the neighbor cache.
-        hal::serialln!("TX stalled, resetting {:02x?}", self.mac);
-        if let Err(reason) = self.restart() {
-            hal::serialln!("port offline: {reason}");
-            self.retry_at = now.saturating_add(self.backoff);
+        // Reset the controller before reusing descriptors. The port is down
+        // until then, so the router also invalidates the neighbor cache. If
+        // one restart has just run, as when whoever holds the other end of
+        // the cable keeps dropping the link, the port stays down until the
+        // next is due: frames complete on their own once the link is back,
+        // or they do not and the restart comes then.
+        if self.pace.take(now) {
+            hal::serialln!("TX stalled, resetting {:02x?}", self.mac);
+            if let Err(reason) = self.restart() {
+                hal::serialln!("port offline: {reason}");
+            }
         }
         false
     }
@@ -305,5 +338,24 @@ impl NicDriver for Nic {
             self.regs.write32(tdt, r.tail as u32);
         }
         published
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_that_keeps_dropping_is_restarted_at_growing_intervals() {
+        let mut pace = Pace::new();
+        // The link drops once a second for five minutes with frames queued.
+        let restarts = (0..300_000u64).step_by(1000).filter(|t| pace.take(*t));
+        assert!(restarts.eq([0, 5000, 15_000, 35_000, 75_000, 135_000, 195_000, 255_000]));
+        // Not while the last interval is still running, nor just after it.
+        pace.settle(374_999);
+        assert!(pace.take(315_000) && !pace.take(374_999));
+        // A minute of quiet beyond it, and a stall is handled at once again.
+        pace.settle(435_000);
+        assert!(pace.take(435_000) && !pace.take(439_999) && pace.take(440_000));
     }
 }

@@ -9,14 +9,9 @@ use crate::packet::{TCP, UDP, put, read};
 
 pub const MAX_TEXT: usize = 1200;
 pub const MAX_MESSAGE: usize = MAX_TEXT + 25;
-/// Nonce grants: a burst of 16, then one per 20 ms, each good for four
-/// seconds. At most 216 are outstanding, so the 256 recorded issue times
-/// always include every grant still valid, and a replayed HELLO cannot
-/// spend the 2^32 nonces of a boot in under two and a half years.
-pub(crate) const GRANT_BURST: u8 = 16;
-const GRANT_INTERVAL: u64 = 20;
+/// A nonce is good for four seconds from its grant. The issue times of
+/// the latest 256 are kept, and an older one is refused whatever its age.
 const GRANT_TTL: u64 = 4000;
-const _: () = assert!(GRANT_BURST as u64 + GRANT_TTL / GRANT_INTERVAL < 256);
 const VERSION: u8 = 1;
 const HELLO: u8 = 2;
 const HELLO_LEN: usize = 41;
@@ -40,28 +35,77 @@ fn matches_tag(correct: [u8; 16], tag: [u8; 16]) -> bool {
     diff == 0
 }
 
-// The separate HELLO exchange authenticates public metadata only; it cannot
-// run commands. The router reserves the sequence, not a crash-prone CLI file.
-pub fn hello(psk: &[u8; 32], challenge: &[u8; 16]) -> [u8; HELLO_LEN] {
+// The handshake authenticates public metadata only; it cannot run commands.
+// The router reserves the sequence, not a crash-prone CLI file. It takes
+// two exchanges, because a HELLO says nothing about when it was made and
+// can be replayed for ever: its answer is a quote of the issue counter,
+// which costs the router nothing, and a nonce is granted only to a claim
+// that names the counter's present value. Granting moves the counter, so a
+// claim is good once and a replay of anything reserves nothing.
+
+/// From the CLI: tagged over its own 25 bytes.
+fn ask(key: &[u8; 32], nonce: u64, challenge: &[u8; 16]) -> [u8; HELLO_LEN] {
     let mut msg = [0; HELLO_LEN];
     msg[0] = HELLO;
-    msg[1..9].copy_from_slice(&u64::MAX.to_le_bytes());
+    msg[1..9].copy_from_slice(&nonce.to_le_bytes());
     msg[9..25].copy_from_slice(challenge);
-    let key = crypto::subkey(psk, challenge);
-    let tag = crypto::tag(&key, &iv(2, u64::MAX), &msg[..25], &[]);
+    let tag = crypto::tag(key, &iv(2, nonce), &msg[..25], &[]);
     msg[25..].copy_from_slice(&tag);
     msg
 }
 
-fn grant(key: &[u8; 32], nonce: u64, salt: &[u8; 16], challenge: &[u8; 16]) -> [u8; HELLO_LEN] {
+/// From the router: tagged together with the challenge it answers.
+fn answer(
+    key: &[u8; 32],
+    domain: u8,
+    nonce: u64,
+    salt: &[u8; 16],
+    challenge: &[u8; 16],
+) -> [u8; HELLO_LEN] {
     let mut msg = [0; HELLO_LEN];
     msg[0] = HELLO;
     msg[1..9].copy_from_slice(&nonce.to_le_bytes());
     msg[9..25].copy_from_slice(salt);
     msg[25..].copy_from_slice(challenge);
-    let tag = crypto::tag(key, &iv(3, nonce), &msg, &[]);
+    let tag = crypto::tag(key, &iv(domain, nonce), &msg, &[]);
     msg[25..].copy_from_slice(&tag);
     msg
+}
+
+pub fn hello(psk: &[u8; 32], challenge: &[u8; 16]) -> [u8; HELLO_LEN] {
+    ask(&crypto::subkey(psk, challenge), u64::MAX, challenge)
+}
+
+/// Every quote of one counter value says the same thing under the session
+/// key, whoever asks, so each challenge gets a key of its own: no two
+/// different messages ever share a one-time authenticator key.
+pub(crate) fn quote(
+    key: &[u8; 32],
+    issued: u64,
+    salt: &[u8; 16],
+    challenge: &[u8; 16],
+) -> [u8; HELLO_LEN] {
+    answer(&crypto::subkey(key, challenge), 4, issued, salt, challenge)
+}
+
+/// The claim that answers a genuine quote, or None for anything else.
+pub fn claim(psk: &[u8; 32], challenge: &[u8; 16], reply: &[u8]) -> Option<[u8; HELLO_LEN]> {
+    if reply.len() != HELLO_LEN || reply.first() != Some(&HELLO) {
+        return None;
+    }
+    let issued = u64::from_le_bytes(read(reply, 1)?);
+    if issued == u64::MAX {
+        return None;
+    }
+    let salt = read(reply, 9)?;
+    let key = crypto::subkey(psk, &salt);
+    let expected = quote(&key, issued, &salt, challenge);
+    matches_tag(read(&expected, 25)?, read(reply, 25)?)
+        .then(|| ask(&crypto::subkey(&key, challenge), issued, challenge))
+}
+
+fn grant(key: &[u8; 32], nonce: u64, salt: &[u8; 16], challenge: &[u8; 16]) -> [u8; HELLO_LEN] {
+    answer(key, 3, nonce, salt, challenge)
 }
 
 pub fn session(psk: &[u8; 32], challenge: &[u8; 16], reply: &[u8]) -> Option<([u8; 32], u64)> {
@@ -137,28 +181,38 @@ impl<const N: usize> RouterEngine<N> {
         let psk = self.cfg.key?;
         let key = crypto::subkey(&psk, &self.cfg.boot_salt);
         if data.first() == Some(&HELLO) {
-            if data.len() != HELLO_LEN || read::<8>(data, 1)? != [0xff; 8] {
+            if data.len() != HELLO_LEN {
                 return None;
             }
+            let named = u64::from_le_bytes(read(data, 1)?);
             let challenge = read(data, 9)?;
-            let expected = hello(&psk, &challenge);
-            if !matches_tag(read(&expected, 25)?, read(data, 25)?) {
-                return None;
-            }
-            let nonce = self.issued.checked_add(1)?;
-            if nonce == u64::MAX || nonce >> 32 != u64::from(self.cfg.epoch) {
-                return None;
-            }
-            let refill = self.now.saturating_sub(self.grant_refill) / GRANT_INTERVAL;
-            let tokens = u64::from(self.grant_tokens).saturating_add(refill);
-            self.grant_refill = self
-                .grant_refill
-                .saturating_add(refill.saturating_mul(GRANT_INTERVAL));
-            self.grant_tokens = tokens.min(u64::from(GRANT_BURST)) as u8;
-            self.grant_tokens = self.grant_tokens.checked_sub(1)?;
-            self.issued = nonce;
-            *self.grants.get_mut(nonce as u8 as usize)? = self.now;
-            put(out, 0, &grant(&key, nonce, &self.cfg.boot_salt, &challenge))?;
+            let sent = read(data, 25)?;
+            let salt = self.cfg.boot_salt;
+            let reply = if named == u64::MAX {
+                let expected = hello(&psk, &challenge);
+                if !matches_tag(read(&expected, 25)?, sent) {
+                    return None;
+                }
+                quote(&key, self.issued, &salt, &challenge)
+            } else {
+                // Only the claim that names the present value: granting
+                // moves it, and with it every copy of this claim lapses.
+                if named != self.issued {
+                    return None;
+                }
+                let expected = ask(&crypto::subkey(&key, &challenge), named, &challenge);
+                if !matches_tag(read(&expected, 25)?, sent) {
+                    return None;
+                }
+                let nonce = self.issued.checked_add(1)?;
+                if nonce == u64::MAX || nonce >> 32 != u64::from(self.cfg.epoch) {
+                    return None;
+                }
+                self.issued = nonce;
+                *self.grants.get_mut(nonce as u8 as usize)? = self.now;
+                grant(&key, nonce, &salt, &challenge)
+            };
+            put(out, 0, &reply)?;
             return Some(HELLO_LEN);
         }
         let mut msg = [0; MAX_MESSAGE];

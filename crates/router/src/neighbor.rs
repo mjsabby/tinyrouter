@@ -61,6 +61,11 @@ impl Address {
         self.ip.filter(|_| matches!(self.state, Dad::Ready))
     }
 
+    /// The address this interface is meant to hold, usable yet or not.
+    pub fn assigned(self) -> Option<Ipv6Addr> {
+        self.ip
+    }
+
     fn conflict(&mut self, ip: Ipv6Addr, now: u64) -> bool {
         if self.ip == Some(ip) && self.ready().is_none() {
             self.state = Dad::Duplicate(now.saturating_add(60_000));

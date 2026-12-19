@@ -575,9 +575,21 @@ fn dhcp6_bytes(rng: &mut Rng, seen: &Seen) -> Vec<u8> {
 fn mgmt_bytes(rng: &mut Rng, seen: &Seen) -> Vec<u8> {
     match rng.below(10) {
         0 => rng.blob(60, 0),
-        1..=3 => {
+        1 => {
             let c: [u8; 16] = rng.bytes(16).try_into().unwrap();
             mgmt::hello(&PSK, &c).to_vec()
+        }
+        2..=3 => {
+            // The claim a CLI would send, usually for the present counter.
+            let c: [u8; 16] = rng.bytes(16).try_into().unwrap();
+            let issued = match rng.below(8) {
+                0 => seen.issued.wrapping_sub(1),
+                1 => rng.u64(),
+                _ => seen.issued,
+            };
+            let key = crypto::subkey(&PSK, &seen.salt);
+            let quote = mgmt::quote(&key, issued, &seen.salt, &c);
+            mgmt::claim(&PSK, &c, &quote).unwrap().to_vec()
         }
         _ => {
             let cmds = [

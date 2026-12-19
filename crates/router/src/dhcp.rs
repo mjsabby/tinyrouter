@@ -604,7 +604,10 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         let opts = b.get(4..)?;
         let server = option6(opts, 2)?;
         let c = &self.r.clients;
+        // Nothing answers an exchange that has not been opened. Until its
+        // first transmission the transaction ID is not yet a random one.
         if !self.r.cfg.dhcp6
+            || c.six.fresh
             || !src.is_unicast_link_local()
             || !(2..=128).contains(&server.len())
             || option6(opts, 1)? != c.duid

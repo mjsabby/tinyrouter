@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use router::MANAGEMENT_PORT;
-use router::mgmt::{Direction, MAX_MESSAGE, MAX_TEXT, hello, open, seal, session};
+use router::mgmt::{Direction, MAX_MESSAGE, MAX_TEXT, claim, hello, open, seal, session};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -87,13 +87,19 @@ fn main() -> Result<()> {
     socket.connect(dst)?;
     let mut challenge = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut challenge)?;
-    // The router issues nonces at a limited rate and a datagram can be lost,
-    // so ask up to three times. The request itself is sent exactly once.
+    // The router quotes its issue counter and grants the next nonce to the
+    // one claim that names it. A datagram can be lost, and another CLI can
+    // claim first, so ask up to three times. The request itself is sent
+    // exactly once.
     let greeting = hello(&psk, &challenge);
+    let wait = Duration::from_secs(1);
     let mut granted = None;
     for _ in 0..3 {
         socket.send(&greeting)?;
-        let wait = Duration::from_secs(1);
+        let Ok(claimed) = receive(&socket, wait, |data| claim(&psk, &challenge, data)) else {
+            continue;
+        };
+        socket.send(&claimed)?;
         if let Ok(found) = receive(&socket, wait, |data| session(&psk, &challenge, data)) {
             granted = Some(found);
             break;
