@@ -37,12 +37,17 @@ fn address(addr: &str) -> Result<SocketAddr> {
     Ok(SocketAddr::new(addr.parse::<IpAddr>()?, MANAGEMENT_PORT))
 }
 
-fn receive<T>(socket: &UdpSocket, parse: impl Fn(&mut [u8]) -> Option<T>) -> Result<T> {
+fn receive<T>(
+    socket: &UdpSocket,
+    wait: Duration,
+    parse: impl Fn(&mut [u8]) -> Option<T>,
+) -> Result<T> {
     let begin = Instant::now();
     let mut buf = [0; MAX_MESSAGE + 1];
     loop {
-        let timeout = Duration::from_secs(3)
+        let timeout = wait
             .checked_sub(begin.elapsed())
+            .filter(|left| !left.is_zero())
             .ok_or("no authenticated reply")?;
         socket.set_read_timeout(Some(timeout))?;
         let n = socket.recv(&mut buf)?;
@@ -82,13 +87,24 @@ fn main() -> Result<()> {
     socket.connect(dst)?;
     let mut challenge = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut challenge)?;
-    socket.send(&hello(&psk, &challenge))?;
-    let (key, nonce) = receive(&socket, |data| session(&psk, &challenge, data))?;
+    // The router issues nonces at a limited rate and a datagram can be lost,
+    // so ask up to three times. The request itself is sent exactly once.
+    let greeting = hello(&psk, &challenge);
+    let mut granted = None;
+    for _ in 0..3 {
+        socket.send(&greeting)?;
+        let wait = Duration::from_secs(1);
+        if let Ok(found) = receive(&socket, wait, |data| session(&psk, &challenge, data)) {
+            granted = Some(found);
+            break;
+        }
+    }
+    let (key, nonce) = granted.ok_or("no authenticated reply")?;
     let mut buf = [0; MAX_MESSAGE + 1];
     let n = seal(&key, Direction::Request, nonce, cmd.as_bytes(), &mut buf)
         .ok_or("command too long")?;
     socket.send(buf.get(..n).ok_or("bad request length")?)?;
-    let body = receive(&socket, |data| {
+    let body = receive(&socket, Duration::from_secs(3), |data| {
         let (seq, body) = open(&key, Direction::Response, data)?;
         (seq == nonce).then(|| body.to_vec())
     })?;

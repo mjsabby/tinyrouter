@@ -9,6 +9,9 @@ const COOKIE: [u8; 4] = [99, 130, 83, 99];
 const SERVERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
 const ANY4: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 const ALL4: Ipv4Addr = Ipv4Addr::BROADCAST;
+/// No lease or delegation is trusted for longer than a week without the
+/// server confirming it, however long a lifetime it (or a forgery) claimed.
+const MAX_LEASE: u32 = 7 * 86_400;
 
 fn until(now: u64, seconds: u32) -> u64 {
     now.saturating_add(u64::from(seconds).saturating_mul(1000))
@@ -26,6 +29,8 @@ enum Phase {
 struct Timer {
     phase: Phase,
     xid: u32,
+    /// The next DHCPv6 transmission opens a new exchange.
+    fresh: bool,
     next: u64,
     backoff: u64,
     t1: u64,
@@ -38,6 +43,7 @@ impl Timer {
         Self {
             phase: Phase::Discover,
             xid: 0,
+            fresh: true,
             next: 0,
             backoff: 1000,
             t1: 0,
@@ -50,9 +56,7 @@ impl Timer {
         self.phase = phase;
         self.backoff = 1000;
         self.next = now;
-        if phase == Phase::Discover || phase == Phase::Renew {
-            self.xid = self.xid.wrapping_mul(1664525).wrapping_add(1013904223);
-        }
+        self.fresh = true;
         if phase == Phase::Discover {
             self.expires = u64::MAX;
         }
@@ -61,11 +65,18 @@ impl Timer {
         }
     }
 
-    fn bound(&mut self, now: u64, life: u32, t1: u32, t2: u32) {
+    /// `fraction` of `basis` stands in for a T2 the server left unset, and
+    /// half of it for T1.
+    fn bound(&mut self, now: u64, life: u32, t1: u32, t2: u32, basis: u32, fraction: (u64, u64)) {
         let (first, second) = if 0 < t1 && t1 < t2 && t2 < life {
             (t1, t2)
         } else {
-            (life / 2, (u64::from(life).saturating_mul(7) / 8) as u32)
+            let (n, d) = fraction;
+            let second = u64::from(basis)
+                .saturating_mul(n)
+                .checked_div(d)
+                .unwrap_or(0) as u32;
+            ((basis / 2).max(1), second.max(1))
         };
         self.phase = Phase::Bound;
         self.t1 = until(now, first);
@@ -150,6 +161,23 @@ impl Pool {
     }
 }
 
+impl Pool {
+    /// The client found its address already in use. Set it aside for ten
+    /// minutes instead of offering it again.
+    fn decline(&mut self, own: Ipv4Addr, mac: Mac, addr: Ipv4Addr, now: u64) -> Option<()> {
+        let base = (own.to_bits() & !255).checked_add(100)?;
+        let pos = usize::try_from(addr.to_bits().checked_sub(base)?).ok()?;
+        let slot = self.0.get_mut(pos)?;
+        if slot.is_some_and(|l| l.mac == mac && l.expires > now) {
+            *slot = Some(Lease {
+                mac: [0; 6],
+                expires: until(now, 600),
+            });
+        }
+        Some(())
+    }
+}
+
 pub(crate) struct Clients {
     four: Timer,
     server: Ipv4Addr,
@@ -179,11 +207,8 @@ impl Clients {
         }
     }
 
-    pub fn init(&mut self, [a, b, c, d, e, f]: Mac, now: u64, epoch: u32) {
+    pub fn init(&mut self, [a, b, c, d, e, f]: Mac, now: u64) {
         self.duid = [0, 3, 0, 1, a, b, c, d, e, f];
-        let seed = u32::from_be_bytes([c, d, e, f]) ^ epoch ^ now as u32;
-        self.four.xid = seed;
-        self.six.xid = !seed;
         self.four.change(Phase::Discover, now);
         self.six.change(Phase::Discover, now);
     }
@@ -309,6 +334,11 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
     }
 
     fn send4(&mut self) -> Option<()> {
+        // A fresh random transaction ID for every transmission, except the
+        // REQUEST that must echo the ID of the OFFER it accepts.
+        if self.r.clients.four.phase != Phase::Request {
+            self.r.clients.four.xid = self.r.rng.u32();
+        }
         let p = self.r.port(WAN)?;
         let c = &self.r.clients;
         let phase = c.four.phase;
@@ -367,11 +397,15 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 || b.first() != Some(&1)
                 || b.get(3) != Some(&0)
                 || ip4(b, 24)? != ANY4
-                || !matches!(opts.msg, 1 | 3)
+                || !matches!(opts.msg, 1 | 3 | 4)
                 || opts.server.is_some_and(|s| s != own)
                 || (ip.dst != ALL4 && ip.dst != own)
             {
                 return None;
+            }
+            if opts.msg == 4 {
+                let leases = &mut self.r.port_mut(i)?.leases;
+                return leases.decline(own, mac, opts.requested?, now);
             }
             let req = if opts.msg == 3 {
                 Some(
@@ -414,6 +448,20 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         {
             return None;
         }
+        // Where a genuine reply can be addressed. A renewal is answered at
+        // the leased address. Before a lease the request carried the
+        // broadcast flag; if the WAN nevertheless has an address (a static
+        // fallback), only a broadcast is accepted, because a datagram routed
+        // to that address from anywhere could otherwise pose as a server.
+        let held = p.v4.map(|(a, _)| a);
+        let addressed = match c.four.phase {
+            Phase::Discover | Phase::Request => ip.dst == ALL4 || held.is_none(),
+            Phase::Renew | Phase::Rebind => held.is_some_and(|a| ip.dst == a),
+            Phase::Bound => false,
+        };
+        if !addressed {
+            return None;
+        }
         let yi = ip4(b, 16)?;
         match (c.four.phase, opts.msg) {
             (Phase::Discover, 2) if unicast4(yi) => {
@@ -429,10 +477,13 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                         return None;
                     }
                     yi
-                } else if yi.is_unspecified() {
-                    p.v4?.0
                 } else {
-                    yi
+                    // A renewal confirms the lease; it cannot move it.
+                    let held = held?;
+                    if !yi.is_unspecified() && yi != held {
+                        return None;
+                    }
+                    held
                 };
                 let len = if let Some(mask) = opts.mask {
                     if mask.count_ones() != mask.leading_ones() {
@@ -452,9 +503,11 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 if opts.life < 4 {
                     return None;
                 }
+                let life = opts.life.min(MAX_LEASE);
                 self.r.set_wan4(Some((addr, len, gateway)))?;
                 self.r.clients.server = server;
-                self.r.clients.four.bound(now, opts.life, opts.t1, opts.t2);
+                let timer = &mut self.r.clients.four;
+                timer.bound(now, life, opts.t1, opts.t2, life, (7, 8));
                 Some(())
             }
             (Phase::Request | Phase::Renew | Phase::Rebind, 6) => {
@@ -467,6 +520,11 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
 
     fn send6(&mut self) -> Option<()> {
         let src = self.r.port(WAN)?.link.ready()?;
+        // A random transaction ID per exchange; retransmissions repeat it.
+        if self.r.clients.six.fresh {
+            self.r.clients.six.xid = self.r.rng.u32();
+            self.r.clients.six.fresh = false;
+        }
         let c = &self.r.clients;
         let msg = match c.six.phase {
             Phase::Discover => 1,
@@ -535,7 +593,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         let server = option6(opts, 2)?;
         let c = &self.r.clients;
         if !self.r.cfg.dhcp6
-            || !(src.is_unicast_link_local() || routable6(src))
+            || !src.is_unicast_link_local()
             || !(2..=128).contains(&server.len())
             || option6(opts, 1)? != c.duid
             || (long(b, 0)? ^ c.six.xid) & 0xff_ffff != 0
@@ -604,6 +662,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             }
             return None;
         };
+        let valid = valid.min(MAX_LEASE);
+        let preferred = preferred.min(valid);
         let na = self.r.cfg.request_na.then(|| ia_addr(opts)).flatten();
         if [
             self.r.cfg.wan6.map(|v| v.0),
@@ -625,7 +685,6 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 put(&mut c.server6, 0, server)?;
                 c.id_len = server.len();
                 c.six.change(Phase::Request, now);
-                c.six.xid = c.six.xid.wrapping_add(1);
                 self.send6()
             }
             (Phase::Request | Phase::Renew | Phase::Rebind, 7) => {
@@ -633,8 +692,12 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 c.id_len = server.len();
                 c.offered_pd = offer;
                 c.offered_na = na.map(|(addr, _)| addr);
-                c.na = na.map(|(addr, life)| (addr, until(now, life)));
-                c.six.bound(now, valid, long(ia, 4)?, long(ia, 8)?);
+                c.na = na.map(|(addr, life)| (addr, until(now, life.min(MAX_LEASE))));
+                // RFC 8415 21.21: unset T1/T2 default to 0.5 and 0.8 of the
+                // preferred lifetime, so renewal precedes deprecation.
+                let basis = if preferred == 0 { valid } else { preferred };
+                c.six
+                    .bound(now, valid, long(ia, 4)?, long(ia, 8)?, basis, (4, 5));
                 self.r.choose_wan6();
                 self.r
                     .delegate(offer, until(now, preferred), until(now, valid));

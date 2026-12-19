@@ -107,6 +107,13 @@ pub fn replace(check: u16, before: u16, after: u16) -> u16 {
     )
 }
 
+/// True for an ICMP message whose every byte outside the checksum is zero.
+pub fn zero_except_checksum(icmp: &[u8]) -> bool {
+    icmp.iter()
+        .enumerate()
+        .all(|(i, b)| *b == 0 || matches!(i, 2 | 3))
+}
+
 pub fn transport(src: IpAddr, dst: IpAddr, proto: u8, data: &[u8]) -> Option<u16> {
     let (a, b) = match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) if proto != ICMP => (sum(&s.octets()), sum(&d.octets())),
@@ -221,42 +228,49 @@ impl Ip {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Segment {
     pub src: u16,
     pub dst: u16,
     /// TCP flags or ICMP type.
     pub flags: u8,
+    /// TCP sequence number, acknowledgment number and payload length of a
+    /// fully parsed segment. Zero for everything else, including quotes.
+    pub seq: u32,
+    pub ack: u32,
+    pub len: u16,
 }
 
 impl Segment {
     pub fn parse(proto: u8, b: &[u8], quoted: bool) -> Option<Self> {
         let h = b.first_chunk::<8>()?;
-        let flags = match proto {
-            TCP if quoted => 0,
+        let mut seg = Self::default();
+        match proto {
+            TCP if quoted => {}
             TCP => {
                 let t = b.first_chunk::<20>()?;
                 let size = usize::from(t[12] >> 4) << 2;
                 if !(20..=b.len()).contains(&size) || t[13] & 2 != 0 && t[13] & 5 != 0 {
                     return None;
                 }
-                t[13]
+                seg.flags = t[13];
+                seg.seq = long(t, 4)?;
+                seg.ack = long(t, 8)?;
+                seg.len = u16::try_from(b.len().checked_sub(size)?).ok()?;
             }
-            UDP if quoted || usize::from(word(h, 4)?) == b.len() => 0,
+            UDP if quoted || usize::from(word(h, 4)?) == b.len() => {}
             ICMP | ICMP6 => {
                 if h[1] != 0 && matches!((proto, h[0]), (ICMP, 0 | 8) | (ICMP6, 128 | 129)) {
                     return None;
                 }
-                return Some(Self {
-                    src: word(h, 4)?,
-                    dst: 0,
-                    flags: h[0],
-                });
+                seg.src = word(h, 4)?;
+                seg.flags = h[0];
+                return Some(seg);
             }
             _ => return None,
-        };
-        let (src, dst) = (word(h, 0)?, word(h, 2)?);
-        (dst != 0 && src != 0).then_some(Self { src, dst, flags })
+        }
+        (seg.src, seg.dst) = (word(h, 0)?, word(h, 2)?);
+        (seg.dst != 0 && seg.src != 0).then_some(seg)
     }
 }
 
@@ -370,6 +384,13 @@ pub fn translate(b: &mut [u8], proto: u8, outgoing: bool, addr: Ipv4Addr, port: 
     set16(h, 10, header)?;
     check = replace(check, word(data, port_at)?, port);
     set16(data, port_at, port)?;
+    // ICMPv4 has no pseudo-header, so the message can be all zero (an echo
+    // reply with identifier and sequence zero and no payload). The sum of
+    // nothing is +0, which RFC 1624 arithmetic cannot produce: its checksum
+    // is 0xffff, not the 0x0000 an incremental update arrives at.
+    if proto == ICMP && check == 0 && zero_except_checksum(data) {
+        check = 0xffff;
+    }
     if !omitted {
         set16(
             data,

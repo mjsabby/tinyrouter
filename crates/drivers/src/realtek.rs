@@ -1,6 +1,6 @@
 //! RTL8111/8168 and RTL8125 in single-queue C+ descriptor mode.
-use crate::Chip;
 use crate::ring::{DEPTH, LAST, Rings, next};
+use crate::{Chip, note};
 use core::sync::atomic::{Ordering, fence};
 use hal::{
     Instant,
@@ -59,7 +59,8 @@ fn profile(chip: Chip, tx_config: u32) -> Option<Profile> {
         (Chip::Rtl8168, 0x2c8..=0x2cf | 0x480 | 0x481 | 0x488..=0x48f) => (false, true, 3 << 14),
         (Chip::Rtl8168, 0x4c0 | 0x509 | 0x541 | 0x5c8 | 0x6c0) => (true, true, 3 << 14 | 1 << 11),
         (Chip::Rtl8125, 0x609) => (true, false, 8 << 27),
-        (Chip::Rtl8125, 0x641 | 0x681 | 0x688..=0x68b | 0x708) => (true, false, 8 << 27 | 1 << 11),
+        // 0x681 is the 8125BP, a DASH part like the 8168DP/EP: not accepted.
+        (Chip::Rtl8125, 0x641 | 0x688..=0x68b | 0x708) => (true, false, 8 << 27 | 1 << 11),
         _ => return None,
     };
     Some(Profile {
@@ -78,17 +79,20 @@ fn mac_modify(m: &Mmio, reg: u16, clear: u16, set: u16) {
     mac_write(m, reg, (m.read32(0xb0) as u16 & !clear) | set);
 }
 
-fn leave_oob(m: &Mmio, newer: bool) -> Result<(), &'static str> {
+/// The FIFO waits are advisory, as in the reference driver.
+fn leave_oob(m: &Mmio, newer: bool) {
     m.write32(0xf0, m.read32(0xf0) | 1 << 19);
     Instant::delay_ms(2);
     m.write8(CMD, m.read8(CMD) & !0x0c);
     Instant::delay_ms(1);
     m.write8(0xd3, m.read8(0xd3) & !0x80);
     mac_modify(m, 0xe8de, 1 << 14, 0);
-    let fifo = || Instant::wait(20, || m.read8(0xd3) & 2 != 0);
-    if !fifo() {
-        return Err("Realtek OOB FIFO");
-    }
+    let fifo = |late| {
+        if !Instant::wait(20, || m.read8(0xd3) & 2 != 0) {
+            note(late);
+        }
+    };
+    fifo("Realtek OOB FIFO not ready");
     if newer {
         for (reg, val) in [(0xc0aa, 0x07d0), (0xc0a6, 0x0150), (0xc01e, 0x5555)] {
             mac_write(m, reg, val);
@@ -96,10 +100,7 @@ fn leave_oob(m: &Mmio, newer: bool) -> Result<(), &'static str> {
     } else {
         mac_modify(m, 0xe8de, 0, 1 << 15);
     }
-    if !fifo() {
-        return Err("Realtek LL-share FIFO");
-    }
-    Ok(())
+    fifo("Realtek LL-share FIFO not ready");
 }
 
 fn phy(m: &Mmio, ocp: bool, reg: u32, value: Option<u16>) -> Option<u16> {
@@ -137,11 +138,15 @@ pub fn init(m: &Mmio, r: &Rings, chip: Chip, device: &mut Device) -> Result<Mac,
     hal::serialln!("Realtek XID={:03x}", (tx_config >> 20) & 0x7cf);
     let rev = profile(chip, tx_config).ok_or("unsupported Realtek MAC revision")?;
     if rev.ocp {
-        leave_oob(m, newer)?;
+        leave_oob(m, newer);
     }
     m.write8(CMD, 0x10);
     if !Instant::wait(100, || m.read8(CMD) & 0x10 == 0) {
         return Err("Realtek reset");
+    }
+    // Quiet after its reset. Keep it off the bus while the rings are rebuilt.
+    if !device.disable_dma() {
+        return Err("PCI master did not stop");
     }
     m.write8(CONFIG, 0xc0);
     if newer {
@@ -236,6 +241,15 @@ mod tests {
         assert!(profile(Chip::Rtl8125, 0x6410_0000).is_some_and(|p| p.ocp));
         assert!(profile(Chip::Rtl8168, 0x5020_0000).is_none());
         assert!(profile(Chip::Rtl8125, u32::MAX).is_none());
+        // DASH-managed parts of either family.
+        for (chip, xid) in [
+            (Chip::Rtl8125, 0x681),
+            (Chip::Rtl8168, 0x502),
+            (Chip::Rtl8168, 0x28a),
+        ] {
+            assert!(profile(chip, xid << 20).is_none());
+        }
+        assert!(profile(Chip::Rtl8125, 0x688 << 20).is_some());
     }
 
     #[test]

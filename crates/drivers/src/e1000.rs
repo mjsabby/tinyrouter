@@ -1,6 +1,6 @@
 //! Queue zero, 16-byte legacy descriptors on QEMU's 82540EM and 82574L.
-use crate::Chip;
 use crate::ring::{BYTES, DEPTH, LAST, Rings, next};
+use crate::{Chip, note};
 use core::sync::atomic::{Ordering, fence};
 use hal::{
     Instant,
@@ -43,19 +43,20 @@ pub fn rearm(r: &Rings, i: usize) {
     r.rx.write(i, [addr as u32, (addr >> 32) as u32, 0, 0]);
 }
 
-fn prepare_82574(regs: &Mmio) -> Result<(), &'static str> {
+/// Neither wait is a reason to give up: like the reference driver, go on
+/// to the reset whether or not the controller confirmed in time.
+fn prepare_82574(regs: &Mmio) {
     regs.write32(0, regs.read32(0) | GIO_MASTER_DISABLE);
     if !Instant::wait(100, || regs.read32(8) & GIO_MASTER_ENABLE == 0) {
-        return Err("e1000e PCIe master busy");
+        note("e1000e PCIe master still busy");
     }
     // The 82574 shares PHY management with firmware across a MAC reset.
     if !Instant::wait(100, || {
         regs.write32(EXTCNF_CTRL, regs.read32(EXTCNF_CTRL) | MDIO_OWNERSHIP);
         regs.read32(EXTCNF_CTRL) & MDIO_OWNERSHIP != 0
     }) {
-        return Err("e1000e MDIO ownership");
+        note("e1000e MDIO ownership not granted");
     }
-    Ok(())
 }
 
 fn configure_82574(regs: &Mmio) -> Result<(), &'static str> {
@@ -81,7 +82,7 @@ pub fn init(regs: &Mmio, r: &Rings, chip: Chip, device: &mut Device) -> Result<M
     regs.write32(RCTL, 0);
     regs.write32(TCTL, 0);
     if pcie {
-        prepare_82574(regs)?;
+        prepare_82574(regs);
     }
     regs.write32(0, regs.read32(0) | RESET);
     Instant::delay_ms(5);
@@ -90,6 +91,10 @@ pub fn init(regs: &Mmio, r: &Rings, chip: Chip, device: &mut Device) -> Result<M
     }
     if !Instant::wait(100, || regs.read32(0) & RESET == 0) {
         return Err("e1000 reset");
+    }
+    // Quiet after its reset. Keep it off the bus while the rings are rebuilt.
+    if !device.disable_dma() {
+        return Err("PCI master did not stop");
     }
     regs.write32(IMC, u32::MAX);
     let _ = regs.read32(0xc0);

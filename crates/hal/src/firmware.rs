@@ -2,6 +2,7 @@ use crate::acpi::{Map, Topology};
 use crate::pci::Bus;
 use crate::{clock, serial, serialln};
 use core::arch::asm;
+use core::sync::atomic::Ordering;
 
 const ERROR: usize = 1 << 63;
 const INVALID_PARAMETER: usize = ERROR | 2;
@@ -66,6 +67,8 @@ struct Runtime {
     get: extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut usize, *mut u32) -> usize,
     next: usize,
     set: extern "efiapi" fn(*const u16, *const Guid, u32, usize, *const u32) -> usize,
+    monotonic: usize,
+    reset: extern "efiapi" fn(u32, usize, usize, *const u8),
 }
 
 const _: () = {
@@ -76,7 +79,18 @@ const _: () = {
     assert!(core::mem::offset_of!(Boot, watchdog) == 256);
     assert!(core::mem::offset_of!(Boot, locate) == 320);
     assert!(core::mem::offset_of!(Runtime, get) == 72);
+    assert!(core::mem::offset_of!(Runtime, reset) == 104);
 };
+
+/// EfiResetCold through the runtime services table recorded at entry.
+pub(crate) fn reset_system(table: usize) {
+    // SAFETY: Zero, or the runtime table of the validated system table.
+    // Runtime services stay mapped after ExitBootServices under the
+    // firmware's page tables, which are still the ones in use.
+    if let Some(rt) = unsafe { (table as *const Runtime).as_ref() } {
+        (rt.reset)(0, 0, 0, core::ptr::null());
+    }
+}
 
 #[derive(PartialEq, Eq)]
 #[repr(C)]
@@ -113,15 +127,22 @@ const RNG: Guid = Guid(
     [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
 );
 
-fn entropy(bs: &Boot) -> Result<[u8; 16], usize> {
+/// A generator stuck on one value fills every word alike.
+fn varied(bytes: &[u8; 48]) -> bool {
+    let words = bytes.as_chunks::<8>().0;
+    words.iter().any(|word| Some(word) != words.first())
+}
+
+/// 16 bytes of public boot salt, then 32 bytes of secret seed.
+fn entropy(bs: &Boot) -> Result<[u8; 48], usize> {
     use core::arch::x86_64::{__cpuid, _rdrand64_step, _rdseed64_step};
     let mut ptr = core::ptr::null();
-    let mut bytes = [0; 16];
+    let mut bytes = [0; 48];
     if (bs.locate)(&RNG, 0, &mut ptr) == 0 {
         // SAFETY: LocateProtocol returned the live EFI_RNG_PROTOCOL interface.
         if let Some(rng) = unsafe { ptr.as_ref() }
             && (rng.get)(rng, core::ptr::null(), bytes.len(), bytes.as_mut_ptr()) == 0
-            && bytes[..8] != bytes[8..]
+            && varied(&bytes)
         {
             return Ok(bytes);
         }
@@ -142,7 +163,7 @@ fn entropy(bs: &Boot) -> Result<[u8; 16], usize> {
         }
         *part = value.to_le_bytes();
     }
-    if bytes[..8] == bytes[8..] {
+    if !varied(&bytes) {
         return Err(ERROR | 7);
     }
     Ok(bytes)
@@ -194,6 +215,8 @@ pub struct Platform {
     pub pci: Bus,
     pub epoch: u32,
     pub boot_salt: [u8; 16],
+    /// Secret per-boot entropy for the router. Every image needs it.
+    pub seed: [u8; 32],
     pub slabs: [Option<Dma>; 4],
 }
 
@@ -261,11 +284,12 @@ pub unsafe fn enter(
     let Some(bs) = (unsafe { sys.boot.as_ref() }) else {
         return INVALID_PARAMETER;
     };
+    crate::RUNTIME.store(sys.runtime as usize, Ordering::Relaxed);
     let status = (bs.watchdog)(0, 0, 0, core::ptr::null());
-    if status != 0 {
-        return status;
-    }
     serial::init();
+    if status != 0 {
+        fail(bs, status);
+    }
     serialln!("tinyrouter: UEFI");
     // SAFETY: UEFI supplies the active text console protocol if present.
     if let Some(console) = unsafe { sys.console.as_ref() } {
@@ -273,12 +297,19 @@ pub unsafe fn enter(
         (console.output)(console, text.as_ptr());
     }
     match prepare(sys, bs, image, run, managed, slab_size) {
-        Err(status) => {
-            serialln!("boot failed: {status:#x}");
-            status
-        }
+        Err(status) => fail(bs, status),
         Ok(never) => match never {},
     }
+}
+
+/// Startup failed before ExitBootServices. Returning would hand control to
+/// the boot manager, whose next option may well be a network boot on the
+/// port facing the WAN. Restart instead: a transient fault gets another
+/// attempt, a lasting one repeats this message.
+fn fail(bs: &Boot, status: usize) -> ! {
+    serialln!("boot failed: {status:#x}; restarting in 30 s");
+    (bs.stall)(30_000_000);
+    crate::reset()
 }
 
 fn prepare(
@@ -298,7 +329,9 @@ fn prepare(
         .iter()
         .find_map(|guid| tables.iter().find(|t| t.guid == *guid).map(|t| t.address))
         .unwrap_or(0);
-    let boot_salt = if managed { entropy(bs)? } else { [0; 16] };
+    let random = entropy(bs)?;
+    let boot_salt = *random.first_chunk().ok_or(INVALID_PARAMETER)?;
+    let seed = *random.last_chunk().ok_or(INVALID_PARAMETER)?;
     let epoch = if managed {
         // SAFETY: Called prior to exiting services through the validated table.
         epoch(unsafe { sys.runtime.as_ref() }.ok_or(INVALID_PARAMETER)?)?
@@ -316,12 +349,20 @@ fn prepare(
         .ok_or(INVALID_PARAMETER)?;
     let mut scratch = bs.pages(MAP_SIZE)?;
     let (map, _) = bs.map(&mut scratch)?;
-    let topology = map.discover(rsdp).unwrap_or(Topology {
-        pci: Bus::legacy(),
-        pm: None,
-        hpet: None,
-        remappers: Default::default(),
+    let topology = map.discover(rsdp).unwrap_or_else(|| {
+        serialln!("ACPI tables unreadable: legacy PCI, DMA remapping state unknown");
+        Topology {
+            pci: Bus::legacy(),
+            pm: None,
+            hpet: None,
+            reset: None,
+            remappers: Default::default(),
+        }
     });
+    if let Some((port, value)) = topology.reset {
+        let register = 1 << 31 | u32::from(port) << 8 | u32::from(value);
+        crate::ACPI_RESET.store(register, Ordering::Relaxed);
+    }
     let freq = clock::calibrate(topology.pm, bs.stall).ok_or(INVALID_PARAMETER)?;
     serialln!(
         "rsdp={rsdp:#x} ecam={} pm={:?} hpet={:?} iommu={} tsc/ms={freq} epoch={epoch}",
@@ -334,6 +375,7 @@ fn prepare(
         pci: topology.pci,
         epoch,
         boot_salt,
+        seed,
         slabs,
     };
     for _ in 0..3 {

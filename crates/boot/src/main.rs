@@ -19,9 +19,14 @@ mod firmware {
         hal::panic(info)
     }
 
+    /// Nothing can be routed like this. A fault that was transient (a NIC
+    /// that did not initialize, a port that enumerated late) may be gone on
+    /// the next attempt, and nobody may be near to power-cycle the box, so
+    /// start over after a pause. A lasting fault repeats its message.
     fn stop(reason: &str) -> ! {
-        serialln!("HALT: {reason}");
-        hal::halt()
+        serialln!("HALT: {reason}; restarting in 30 s");
+        Instant::delay_ms(30_000);
+        hal::reset()
     }
 
     extern "efiapi" fn start(platform: &mut Platform) -> ! {
@@ -83,12 +88,16 @@ mod firmware {
         )));
         cfg.epoch = platform.epoch;
         cfg.boot_salt = platform.boot_salt;
+        cfg.seed = platform.seed;
         cfg
     }
 
     #[cfg(not(feature = "configured"))]
-    fn configuration(_: &Platform) -> Config {
-        Config::default()
+    fn configuration(platform: &Platform) -> Config {
+        Config {
+            seed: platform.seed,
+            ..Config::default()
+        }
     }
 
     struct Console {

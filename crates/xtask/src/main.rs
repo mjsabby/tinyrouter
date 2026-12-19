@@ -91,14 +91,25 @@ fn image(dir: Option<PathBuf>, diagnostics: bool) -> Result<()> {
             return Err("mgmt.key must contain 32 random bytes".into());
         }
         let text = fs::read_to_string(dir.join("router.conf"))?;
-        router::Config::parse(&text)
-            .ok_or("invalid router.conf")?
-            .validate()?;
+        let config = router::Config::parse(&text).ok_or("invalid router.conf")?;
+        config.validate()?;
+        // Without a pinned port list the number of LANs is found at boot.
+        if let Some((ports, reason)) = (3..=router::MAX_PORTS)
+            .find_map(|ports| Some((ports, config.validate_for(ports).err()?)))
+            .filter(|_| config.ports[0].is_none())
+        {
+            eprintln!("warning: with {ports} supported NICs this image stops at boot: {reason}");
+        }
+        // Never put a configured binary or its intermediate objects in the
+        // public build tree, nor in a build directory configured elsewhere:
+        // an inherited build.build-dir would otherwise receive a copy of
+        // the binary, and with it the key.
+        let build = dir.join("build");
         cargo
             .env("TINYROUTER_CONFIG", &dir)
+            .env("CARGO_BUILD_BUILD_DIR", &build)
             .args(["--features", "configured"]);
-        // Never put a configured binary or its intermediate objects in the public build tree.
-        dir.join("build")
+        build
     } else {
         env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from)
     };

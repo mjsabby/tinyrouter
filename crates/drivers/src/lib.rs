@@ -45,6 +45,18 @@ pub struct Nic {
     rings: Rings,
     stalled: Option<u64>,
     offline: bool,
+    /// When to try bringing an offline port back, and the wait after that.
+    retry_at: u64,
+    backoff: u64,
+}
+
+const RETRY_FIRST: u64 = 5000;
+const RETRY_SLOWEST: u64 = 60_000;
+
+/// Something worth knowing during bring-up that does not stop a restart.
+fn note(_message: &str) {
+    #[cfg(feature = "bringup-diag")]
+    hal::serialln!("{_message}");
 }
 
 impl Nic {
@@ -68,16 +80,18 @@ impl Nic {
             mac: [0; 6],
             stalled: None,
             offline: true,
+            retry_at: 0,
+            backoff: RETRY_FIRST,
         };
         nic.restart()?;
         Ok(nic)
     }
 
+    /// Each driver first asks its controller to stop while bus mastering is
+    /// still on, so that requests in flight can drain, resets it, and only
+    /// then takes it off the bus to rebuild the rings.
     fn restart(&mut self) -> Result<(), &'static str> {
         self.offline = true;
-        if !self.device.disable_dma() {
-            return Err("PCI master did not stop");
-        }
         let result = match self.chip {
             Chip::E1000 | Chip::E1000e => {
                 e1000::init(&self.regs, &self.rings, self.chip, &mut self.device)
@@ -126,8 +140,28 @@ impl NicDriver for Nic {
     }
 
     fn poll_link(&mut self, now: u64) -> bool {
+        if self.offline {
+            // A failed restart is tried again, at growing intervals, rather
+            // than leaving the port dead until someone power-cycles the box.
+            if now >= self.retry_at {
+                match self.restart() {
+                    Ok(()) => {
+                        self.backoff = RETRY_FIRST;
+                        hal::serialln!("port {:02x?} back online", self.mac);
+                    }
+                    Err(reason) => {
+                        self.retry_at = now.saturating_add(self.backoff);
+                        self.backoff = self.backoff.saturating_mul(2).min(RETRY_SLOWEST);
+                        hal::serialln!("port {:02x?} still offline: {reason}", self.mac);
+                    }
+                }
+            }
+            // Down for this sample either way: the router then starts over
+            // with neighbors and address detection once the port is back.
+            return false;
+        }
         let up = self.link_up();
-        if self.offline || self.rings.clean == self.rings.tail {
+        if self.rings.clean == self.rings.tail {
             self.stalled = None;
             return up;
         }
@@ -140,6 +174,7 @@ impl NicDriver for Nic {
         hal::serialln!("TX stalled, resetting {:02x?}", self.mac);
         if let Err(reason) = self.restart() {
             hal::serialln!("port offline: {reason}");
+            self.retry_at = now.saturating_add(self.backoff);
         }
         false
     }
@@ -206,8 +241,10 @@ impl NicDriver for Nic {
         if old != r.clean {
             self.stalled = None;
         }
-        // 8168 can lose a TxPoll during a burst. Re-kick only on progress.
-        if old != r.clean && r.clean != r.tail && matches!(self.chip, Chip::Rtl8168) {
+        // A TxPoll can be lost during a burst. Re-kick on progress, for both
+        // families, as the reference driver does.
+        if old != r.clean && r.clean != r.tail && matches!(self.chip, Chip::Rtl8168 | Chip::Rtl8125)
+        {
             realtek::kick(&self.regs, self.chip);
         }
     }
