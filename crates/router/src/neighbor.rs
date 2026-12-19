@@ -7,6 +7,7 @@ use crate::packet::*;
 pub const NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 pub const ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 const CAPACITY: usize = 256;
+const TWO_HOURS: u64 = 7_200_000;
 
 pub fn link_local([a, b, c, d, e, f]: Mac) -> Ipv6Addr {
     Ipv6Addr::from_bits(
@@ -28,7 +29,9 @@ enum Dad {
     Pending,
     Waiting(u64),
     Ready,
-    Duplicate,
+    /// Another node holds the address. Probe again at this time: the claim
+    /// may have been transient, or forged.
+    Duplicate(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -58,9 +61,9 @@ impl Address {
         self.ip.filter(|_| matches!(self.state, Dad::Ready))
     }
 
-    fn conflict(&mut self, ip: Ipv6Addr) -> bool {
+    fn conflict(&mut self, ip: Ipv6Addr, now: u64) -> bool {
         if self.ip == Some(ip) && self.ready().is_none() {
-            self.state = Dad::Duplicate;
+            self.state = Dad::Duplicate(now.saturating_add(60_000));
             return true;
         }
         false
@@ -74,6 +77,7 @@ impl Address {
                 return Some(ip);
             }
             Dad::Waiting(t) if t <= now => self.state = Dad::Ready,
+            Dad::Duplicate(t) if t <= now => self.state = Dad::Pending,
             _ => {}
         }
         None
@@ -130,19 +134,27 @@ impl Cache {
 
     fn insert(&mut self, entry: Entry) -> Option<()> {
         if let Some(e) = self.get(entry.ip) {
-            *e = entry;
+            *e = Entry {
+                used: e.used,
+                ..entry
+            };
             return Some(());
         }
+        // Idle entries go first. One that is carrying traffic (a gateway)
+        // yields only to a lookup the router itself needs, never to a node
+        // that merely announced itself.
+        let demand = entry.state == State::Incomplete;
         let i = self.entries.iter().position(Option::is_none).or_else(|| {
             self.entries
                 .iter()
                 .enumerate()
                 .filter_map(|(i, e)| {
                     let e = e.as_ref()?;
-                    (e.state != State::Incomplete).then_some((e.due, i))
+                    (e.state != State::Incomplete && (demand || !e.used))
+                        .then_some((e.used, e.due, i))
                 })
                 .min()
-                .map(|(_, i)| i)
+                .map(|(_, _, i)| i)
         })?;
         *self.entries.get_mut(i)? = Some(entry);
         Some(())
@@ -332,7 +344,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         self.send(i, multicast_mac(dst), pkt)
     }
 
-    fn announce(&mut self, i: usize) -> Option<()> {
+    /// Periodic multicast advertisement, or with `to` a solicited answer.
+    fn announce(&mut self, i: usize, to: Option<(Ipv6Addr, Mac)>) -> Option<()> {
         let p = self.r.port(i)?;
         let src = p.link.ready()?;
         if i == WAN {
@@ -384,9 +397,15 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 )?;
                 len = len.checked_add(32)?;
             }
-            let pkt = frame(src.into(), NODES.into(), ICMP6, 255, b.get(..len)?)?;
-            self.send(i, multicast_mac(NODES), pkt)?;
-            self.r.port_mut(i)?.announce_at = self.r.now.saturating_add(interval);
+            let (dst, mac) = to.unwrap_or((NODES, multicast_mac(NODES)));
+            let pkt = frame(src.into(), dst.into(), ICMP6, 255, b.get(..len)?)?;
+            self.send(i, mac, pkt)?;
+            if to.is_none() {
+                let now = self.r.now;
+                let p = self.r.port_mut(i)?;
+                p.announced = now;
+                p.announce_at = now.saturating_add(interval);
+            }
         }
         Some(())
     }
@@ -395,27 +414,55 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         if !src.is_unicast_link_local() {
             return None;
         }
+        // One default router at a time. While a discovered one is alive, no
+        // other address can take the route, the WAN address or its neighbor
+        // entry. (A configured gateway does give way to a discovered one.)
+        let now = self.r.now;
+        let discovered = self.r.gw6.filter(|_| self.r.gw_until != u64::MAX);
+        if discovered.is_some_and(|router| router != src) {
+            return None;
+        }
         let mut options = b.get(16..)?;
         nd_options(options, mac, 1)?;
+        let held = self.r.slaac;
         let mut auto = None;
         while !options.is_empty() {
             let [kind, units] = *options.first_chunk::<2>()?;
             let (opt, rest) = options.split_at_checked(usize::from(units).checked_mul(8)?)?;
             if kind == 3 && units == 4 && opt.get(2) == Some(&64) && opt.get(3)? & 0x40 != 0 {
                 let prefix = ip6(opt, 16)?;
-                let valid = long(opt, 4)?;
-                if routable6(prefix) && long(opt, 8)? <= valid {
+                let seconds = long(opt, 4)?;
+                if routable6(prefix) && long(opt, 8)? <= seconds {
                     let id = link_local(self.r.port(WAN)?.mac).to_bits() as u64;
                     let addr = Ipv6Addr::from_bits(
                         (prefix.to_bits() & (u128::MAX << 64)) | u128::from(id),
                     );
-                    if !self.r.prefix.is_some_and(|(p, n)| prefix6(p, addr, n)) {
-                        auto = Some((
-                            addr,
-                            self.r
-                                .now
-                                .saturating_add(u64::from(valid).saturating_mul(1000)),
-                        ));
+                    // Never an address inside a LAN prefix, delegated now or
+                    // configured as the fallback a delegation returns to.
+                    let lan =
+                        |p: Option<(Ipv6Addr, u8)>| p.is_some_and(|(p, n)| prefix6(p, addr, n));
+                    let valid = u64::from(seconds).saturating_mul(1000);
+                    let until = match held {
+                        _ if lan(self.r.prefix) || lan(self.r.cfg.prefix) => None,
+                        // RFC 4862 5.5.3(e): an unauthenticated advertisement
+                        // may extend the lifetime of an address in use, but
+                        // not cut what remains of it below two hours.
+                        Some((a, t)) if a == addr => {
+                            let remaining = t.saturating_sub(now);
+                            Some(if valid > TWO_HOURS || valid > remaining {
+                                now.saturating_add(valid)
+                            } else if remaining <= TWO_HOURS {
+                                t
+                            } else {
+                                now.saturating_add(TWO_HOURS)
+                            })
+                        }
+                        // Nothing to withdraw from an address never configured.
+                        _ if valid == 0 => None,
+                        _ => Some(now.saturating_add(valid)),
+                    };
+                    if let Some(until) = until {
+                        auto = Some((addr, until));
                     }
                 }
             }
@@ -431,8 +478,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 self.announce_lans();
             }
             self.r.gw6 = Some(src);
-            self.r.gw_until = self.r.now.saturating_add(seconds.saturating_mul(1000));
-        } else if self.r.gw6 == Some(src) {
+            self.r.gw_until = now.saturating_add(seconds.saturating_mul(1000));
+        } else if discovered == Some(src) {
             self.r.gw_until = 0;
         }
         self.learn(WAN, src.into(), mac)
@@ -442,6 +489,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         let (IpAddr::V6(src), IpAddr::V6(dst)) = (ip.src, ip.dst) else {
             return None;
         };
+        let now = self.r.now;
         let p = self.r.port(i)?;
         let own = p.link.ready() == Some(dst) || p.global.ready() == Some(dst);
         let unknown = src.is_unspecified();
@@ -451,10 +499,19 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         match *b.first()? {
             133 if i != WAN && (dst == ROUTERS || own) => {
                 nd_options(b.get(8..)?, mac, if unknown { 0 } else { 1 })?;
-                if !unknown {
-                    self.learn(i, src.into(), mac);
+                if unknown {
+                    // No address to answer. Bring the next multicast
+                    // advertisement forward, but never to within three
+                    // seconds of the last (RFC 4861 MIN_DELAY_BETWEEN_RAS).
+                    let p = self.r.port_mut(i)?;
+                    p.announce_at = p.announce_at.min(p.announced.saturating_add(3000));
+                    return Some(());
                 }
-                self.announce(i)
+                // Answer the solicitor alone, within a per-tick budget, so a
+                // flood of solicitations is not relayed to the whole link.
+                self.learn(i, src.into(), mac);
+                self.r.solicited_left = self.r.solicited_left.checked_sub(1)?;
+                self.announce(i, Some((src, mac)))
             }
             134 if i == WAN && (dst == NODES || own) => self.advertisement(mac, src, b),
             kind @ (135 | 136) => {
@@ -475,17 +532,23 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                         return None;
                     }
                     let p = self.r.port_mut(i)?;
-                    if p.link.conflict(target) || p.global.conflict(target) {
+                    if p.link.conflict(target, now) || p.global.conflict(target, now) {
                         return Some(());
                     }
-                    p.cache.get(target.into())?;
+                    let known = p.cache.get(target.into())?;
+                    // Without the Override flag an advertisement does not
+                    // replace an address already known (RFC 4861 7.2.5).
+                    if known.state != State::Incomplete && known.mac != mac && b.get(4)? & 0x20 == 0
+                    {
+                        return Some(());
+                    }
                     return self.learn(i, target.into(), mac);
                 }
                 if dst != solicited(target) && (unknown || dst != target) {
                     return None;
                 }
                 let p = self.r.port_mut(i)?;
-                if unknown && (p.link.conflict(target) || p.global.conflict(target)) {
+                if unknown && (p.link.conflict(target, now) || p.global.conflict(target, now)) {
                     return Some(());
                 }
                 if p.link.ready() != Some(target) && p.global.ready() != Some(target) {
@@ -562,7 +625,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                     || self.r.gw6.is_none()
                     || self.r.port(i).is_some_and(|p| p.announce_at == 0))
             {
-                self.announce(i);
+                self.announce(i, None);
             }
             for j in 0..CAPACITY {
                 let Some(p) = self.r.port_mut(i) else { break };
@@ -580,6 +643,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                         e.due = now.saturating_add(300_000);
                     }
                     State::Reachable if e.used => {
+                        // Stays only if it is used again after answering.
+                        e.used = false;
                         e.state = State::Probe;
                         e.tries = 1;
                         e.due = now.saturating_add(1000);

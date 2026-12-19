@@ -1,5 +1,6 @@
 //! Intel I225/I226, advanced one-buffer RX and TX data descriptors, queue 0.
 use crate::e1000::{mac, program, rearm};
+use crate::note;
 use crate::ring::{DEPTH, LAST, Rings, next};
 use core::sync::atomic::{Ordering, fence};
 use hal::{
@@ -102,9 +103,11 @@ fn disable_eee(m: &Mmio) -> Option<()> {
 }
 
 pub fn init(m: &Mmio, r: &Rings, device: &mut Device) -> Result<Mac, &'static str> {
+    // As in the reference driver, a controller that does not confirm in
+    // time is reset all the same.
     m.write32(CTRL, m.read32(CTRL) | 4);
     if !Instant::wait(100, || m.read32(STATUS) & (1 << 19) == 0) {
-        return Err("igc PCIe master busy");
+        note("igc PCIe master still busy");
     }
     mask(m);
     m.write32(RCTL, 0);
@@ -117,6 +120,10 @@ pub fn init(m: &Mmio, r: &Rings, device: &mut Device) -> Result<Mac, &'static st
         m.read32(CTRL) & RESET == 0 && m.read32(EECD) & 0x200 != 0
     }) {
         return Err("igc NVM/reset");
+    }
+    // Quiet after its reset. Keep it off the bus while the rings are rebuilt.
+    if !device.disable_dma() {
+        return Err("PCI master did not stop");
     }
     mask(m);
     m.write32(0x18, m.read32(0x18) | 1 << 28); // CTRL_EXT.DRV_LOAD

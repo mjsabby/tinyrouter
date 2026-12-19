@@ -1,0 +1,980 @@
+//! Each test replays an attack that worked before the corresponding fix.
+use super::*;
+use crate::flow::Rule;
+use std::boxed::Box;
+
+pub(super) fn is_udp(p: &PacketBuf, sport: u16, dport: u16) -> bool {
+    let raw = p.bytes();
+    let parsed = word(raw, 12).and_then(|ether| {
+        let ip = Ip::parse(ether, &raw[14..])?;
+        Some((ip.proto, ip.segment(&raw[14..])?))
+    });
+    parsed.is_some_and(|(proto, s)| proto == UDP && (s.src, s.dst) == (sport, dport))
+}
+
+fn last_udp(lab: &Lab, sport: u16, dport: u16) -> PacketBuf {
+    lab.nics[0]
+        .tx
+        .iter()
+        .rev()
+        .find(|p| is_udp(p, sport, dport))
+        .cloned()
+        .expect("client transmission")
+}
+
+fn rx_from(lab: &mut Lab, i: usize, mac: Mac, mut p: PacketBuf) {
+    let ether = word(p.bytes(), 12).unwrap();
+    let mut dst = lab.nics[i].mac;
+    if ether == V6
+        && let Some(a) = ip6(p.bytes(), 38)
+        && a.is_multicast()
+    {
+        dst = multicast_mac(a);
+    }
+    ethernet(&mut p, mac, dst, ether).unwrap();
+    lab.nics[i].rx.push_back(p);
+    lab.tick(lab.r.now);
+}
+
+fn tcp_at(src: IpAddr, dst: IpAddr, ports: (u16, u16), flags: u8, seq: u32, ack: u32) -> PacketBuf {
+    let mut t = [0; 20];
+    set16(&mut t, 0, ports.0).unwrap();
+    set16(&mut t, 2, ports.1).unwrap();
+    set32(&mut t, 4, seq).unwrap();
+    set32(&mut t, 8, ack).unwrap();
+    t[12] = 0x50;
+    t[13] = flags;
+    frame(src, dst, TCP, 64, &t).unwrap()
+}
+
+fn bootreply(xid: u32, yi: Ipv4Addr, opts: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 240];
+    b[..3].copy_from_slice(&[2, 1, 6]);
+    b[4..8].copy_from_slice(&xid.to_be_bytes());
+    b[16..20].copy_from_slice(&yi.octets());
+    b[28..34].copy_from_slice(&WAN);
+    b[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    b.extend_from_slice(opts);
+    b
+}
+
+/// ADVERTISE (2) or REPLY (7) delegating `prefix`/64 with the given T1 and lifetimes.
+fn dhcp6_msg(
+    kind: u8,
+    xid: &[u8],
+    t1: u32,
+    prefix: Ipv6Addr,
+    preferred: u32,
+    valid: u32,
+) -> Vec<u8> {
+    let mut m = vec![kind];
+    m.extend_from_slice(xid);
+    m.extend_from_slice(&[0, 1, 0, 10, 0, 3, 0, 1]);
+    m.extend_from_slice(&WAN);
+    m.extend_from_slice(&[0, 2, 0, 10, 0, 3, 0, 1, 0xde, 0xad, 0xbe, 0xef, 0, 1]);
+    m.extend_from_slice(&[0, 25, 0, 41, 0, 0, 0, 1]);
+    m.extend_from_slice(&t1.to_be_bytes());
+    m.extend_from_slice(&t1.saturating_add(u32::from(t1 != 0)).to_be_bytes());
+    m.extend_from_slice(&[0, 26, 0, 25]);
+    m.extend_from_slice(&preferred.to_be_bytes());
+    m.extend_from_slice(&valid.to_be_bytes());
+    m.push(64);
+    m.extend_from_slice(&prefix.octets());
+    m
+}
+
+const EVIL6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0);
+
+#[test]
+fn dhcp6_hears_only_link_local_servers_on_the_link_local_address() {
+    let mut lab = Lab::start(Config {
+        dhcp6: true,
+        ..config()
+    });
+    lab.tick(1000);
+    lab.neighbors();
+    lab.tick(1100);
+    let sol = last_udp(&lab, 546, 547);
+    let xid = sol.bytes()[63..66].to_vec();
+    lab.clear();
+    // The right transaction ID and DUID are not enough: a server or relay
+    // is on the link, and answers the client's link-local address.
+    let advert = dhcp6_msg(2, &xid, 1, EVIL6, 256, 256);
+    let gw = link_local(GATE);
+    for (src, dst) in [(R6, W6), (R6, link_local(WAN)), (gw, W6)] {
+        lab.rx(0, udp(src.into(), dst.into(), 547, 546, &advert).unwrap());
+        lab.empty();
+    }
+    assert_eq!(lab.r.prefix, Some((L6, 56)));
+    lab.rx(
+        0,
+        udp(gw.into(), link_local(WAN).into(), 547, 546, &advert).unwrap(),
+    );
+    let request = lab.take(0);
+    assert_eq!(request.bytes()[62], 3);
+    // Each exchange and each boot draws its own ID from the boot entropy.
+    assert_ne!(&request.bytes()[63..66], &xid[..]);
+    let mut other = Lab::start(Config {
+        dhcp6: true,
+        seed: [9; 32],
+        ..config()
+    });
+    other.tick(1000);
+    other.tick(1100);
+    assert_ne!(&last_udp(&other, 546, 547).bytes()[63..66], &xid[..]);
+}
+
+#[test]
+fn dhcp6_lifetimes_are_capped_and_unset_t1_follows_the_preferred_lifetime() {
+    let mut lab = Lab::start(Config {
+        dhcp6: true,
+        prefix: None,
+        ..config()
+    });
+    lab.tick(1000);
+    lab.tick(1100);
+    let gw = link_local(GATE);
+    let send = |b: &[u8]| udp(gw.into(), link_local(WAN).into(), 547, 546, b).unwrap();
+    let exchange = |lab: &mut Lab, preferred: u32, valid: u32| {
+        let xid = last_udp(lab, 546, 547).bytes()[63..66].to_vec();
+        lab.clear();
+        lab.rx(0, send(&dhcp6_msg(2, &xid, 0, EVIL6, preferred, valid)));
+        let xid = lab.take(0).bytes()[63..66].to_vec();
+        lab.rx(0, send(&dhcp6_msg(7, &xid, 0, EVIL6, preferred, valid)));
+        assert_eq!(lab.r.prefix, Some((EVIL6, 64)));
+        lab.clear();
+    };
+    // T1 unset, preferred 600 s of a day-long lifetime: renew at 300 s.
+    exchange(&mut lab, 600, 86_400);
+    let bound = lab.r.now;
+    lab.tick(bound + 299_000);
+    assert!(!lab.nics[0].tx.iter().any(|p| is_udp(p, 546, 547)));
+    lab.tick(bound + 300_100);
+    assert_eq!(last_udp(&lab, 546, 547).bytes()[62], 5);
+    // A lifetime of 136 years is trusted for a week: renewal after half of
+    // that, and without an answer the delegation ends.
+    let mut lab = Lab::start(Config {
+        dhcp6: true,
+        prefix: None,
+        ..config()
+    });
+    lab.tick(1000);
+    lab.tick(1100);
+    exchange(&mut lab, u32::MAX, u32::MAX);
+    let bound = lab.r.now;
+    lab.tick(bound + 302_400_100);
+    assert_eq!(last_udp(&lab, 546, 547).bytes()[62], 5);
+    lab.tick(bound + 604_800_100);
+    assert_eq!(lab.r.prefix, None);
+}
+
+#[test]
+fn dhcp4_beside_a_static_address_takes_only_broadcast_replies_and_caps_the_lease() {
+    // The template default dhcp4=true with a static `wan=` fallback.
+    let mut lab = Lab::start(Config {
+        dhcp4: true,
+        ..config()
+    });
+    let first = long(lab.take(0).bytes(), 46).unwrap();
+    lab.tick(1000);
+    let xid = long(last_udp(&lab, 68, 67).bytes(), 46).unwrap();
+    assert_ne!(xid, first, "a new ID for every DISCOVER");
+    lab.neighbors();
+    let evil = Ipv4Addr::new(203, 0, 113, 50);
+    let offer = bootreply(xid, evil, &[53, 1, 2, 54, 4, 203, 0, 113, 1, 255]);
+    // Routed to the static address from anywhere, with the right ID: no.
+    lab.rx(0, udp(R4.into(), W4.into(), 67, 68, &offer).unwrap());
+    lab.empty();
+    // The same offer as a broadcast on the link is what a server sends.
+    let all = Ipv4Addr::BROADCAST;
+    lab.rx(0, udp(G4.into(), all.into(), 67, 68, &offer).unwrap());
+    assert_eq!(lab.take(0).bytes()[284], 3);
+    let ack = bootreply(
+        xid,
+        evil,
+        &[
+            53, 1, 5, 54, 4, 203, 0, 113, 1, 1, 4, 255, 255, 255, 0, 3, 4, 203, 0, 113, 1, 51, 4,
+            255, 255, 255, 255, 58, 4, 255, 255, 255, 253, 59, 4, 255, 255, 255, 254, 255,
+        ],
+    );
+    lab.rx(0, udp(R4.into(), W4.into(), 67, 68, &ack).unwrap());
+    assert_eq!(lab.r.port(0).unwrap().v4, Some((W4, 24)));
+    lab.rx(0, udp(G4.into(), all.into(), 67, 68, &ack).unwrap());
+    assert_eq!(lab.r.port(0).unwrap().v4, Some((evil, 24)));
+    // "Forever" is a week: a renewal is attempted halfway, and with no
+    // server confirming it the lease ends and the fallback returns.
+    let bound = lab.r.now;
+    lab.clear();
+    lab.tick(bound + 302_400_100);
+    let renewing = lab.nics[0]
+        .tx
+        .iter()
+        .any(|p| ip4(p.bytes(), 38) == Some(Ipv4Addr::new(203, 0, 113, 1)));
+    assert!(renewing, "resolving the server for a renewal");
+    lab.tick(bound + 604_800_100);
+    assert_eq!(lab.r.port(0).unwrap().v4, Some((W4, 24)));
+}
+
+#[test]
+fn dhcp4_renewal_is_answered_at_the_lease_and_cannot_move_it() {
+    let mut lab = Lab::start(Config {
+        dhcp4: true,
+        wan: None,
+        ..config()
+    });
+    let xid = long(lab.take(0).bytes(), 46).unwrap();
+    let options = |kind: u8| {
+        [
+            53, 1, kind, 54, 4, 192, 0, 2, 1, 1, 4, 255, 255, 255, 0, 3, 4, 192, 0, 2, 1, 51, 4, 0,
+            0, 0, 16, 58, 4, 0, 0, 0, 8, 59, 4, 0, 0, 0, 14, 255,
+        ]
+    };
+    let all = Ipv4Addr::BROADCAST;
+    lab.rx(
+        0,
+        udp(
+            G4.into(),
+            all.into(),
+            67,
+            68,
+            &bootreply(xid, W4, &options(2)),
+        )
+        .unwrap(),
+    );
+    lab.rx(
+        0,
+        udp(
+            G4.into(),
+            all.into(),
+            67,
+            68,
+            &bootreply(xid, W4, &options(5)),
+        )
+        .unwrap(),
+    );
+    assert_eq!(lab.r.port(0).unwrap().v4, Some((W4, 24)));
+    lab.tick(1000);
+    lab.neighbors();
+    lab.tick(8000);
+    let xid = long(last_udp(&lab, 68, 67).bytes(), 46).unwrap();
+    // Renewing. Not a broadcast, and not a different address.
+    let elsewhere = Ipv4Addr::new(192, 0, 2, 77);
+    lab.rx(
+        0,
+        udp(
+            G4.into(),
+            all.into(),
+            67,
+            68,
+            &bootreply(xid, W4, &options(5)),
+        )
+        .unwrap(),
+    );
+    lab.rx(
+        0,
+        udp(
+            G4.into(),
+            W4.into(),
+            67,
+            68,
+            &bootreply(xid, elsewhere, &options(5)),
+        )
+        .unwrap(),
+    );
+    lab.tick(16_100);
+    assert_eq!(lab.r.port(0).unwrap().v4, None, "neither renewed the lease");
+}
+
+fn handshake(lab: &mut Lab, isn: u32) -> u16 {
+    let (h, r, w): (IpAddr, IpAddr, IpAddr) = (H4.into(), R4.into(), W4.into());
+    lab.rx(1, tcp_at(h, r, (40000, 443), 2, isn, 0));
+    let mapped = inspect(&lab.take(0)).1.src;
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x12, 5000, isn + 1));
+    lab.take(1);
+    lab.rx(1, tcp_at(h, r, (40000, 443), 0x10, isn + 1, 5001));
+    lab.take(0);
+    mapped
+}
+
+#[test]
+fn forged_reset_or_fin_does_not_shorten_an_established_flow() {
+    let (h, r, w): (IpAddr, IpAddr, IpAddr) = (H4.into(), R4.into(), W4.into());
+    let mut lab = Lab::new();
+    lab.neighbors();
+    let mapped = handshake(&mut lab, 1000);
+    // Blind: right addresses and ports, a guessed sequence number.
+    lab.rx(0, tcp_at(r, w, (443, mapped), 4, 0x7000_0000, 0));
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x11, 0x7000_0000, 1001));
+    assert_eq!(
+        lab.nics[1].tx.len(),
+        2,
+        "still delivered: the host judges them"
+    );
+    lab.tick(lab.r.now + 31_000);
+    lab.neighbors();
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x18, 5001, 1001));
+    lab.take(1);
+    // A reset that fits what the LAN host acknowledged does close it.
+    lab.rx(0, tcp_at(r, w, (443, mapped), 4, 5001, 0));
+    lab.take(1);
+    lab.tick(lab.r.now + 30_001);
+    lab.neighbors();
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x18, 5001, 1001));
+    lab.rx(1, tcp_at(h, r, (40000, 443), 0x18, 1001, 5001));
+    lab.empty();
+}
+
+#[test]
+fn a_reused_tuple_starts_over_after_a_close() {
+    let (h, r, w): (IpAddr, IpAddr, IpAddr) = (H4.into(), R4.into(), W4.into());
+    let mut lab = Lab::new();
+    lab.neighbors();
+    let mapped = handshake(&mut lab, 1000);
+    lab.rx(1, tcp_at(h, r, (40000, 443), 0x11, 1001, 5001));
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x11, 5001, 1002));
+    lab.clear();
+    lab.tick(lab.r.now + 5000);
+    assert_eq!(handshake(&mut lab, 90_000), mapped);
+    lab.tick(lab.r.now + 31_000);
+    lab.neighbors();
+    lab.rx(0, tcp_at(r, w, (443, mapped), 0x18, 5001, 90_001));
+    lab.take(1);
+}
+
+fn big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// The production-size engine with one WAN and one LAN.
+struct Big {
+    r: Box<RouterEngine>,
+    nics: [MockNic; 2],
+}
+
+impl Big {
+    fn new() -> Self {
+        let mut nics = [MockNic::new(WAN), MockNic::new(LAN)];
+        let mut r: Box<RouterEngine> = Box::default();
+        r.start(config(), &nics, 0).unwrap();
+        r.poll_step(&mut nics, 0);
+        r.poll_step(&mut nics, 1000);
+        let mut big = Self { r, nics };
+        big.rx(1, HOST, arp_frame(HOST, H4, L4, None).unwrap());
+        big.rx(0, GATE, arp_frame(GATE, G4, W4, None).unwrap());
+        big.clear();
+        big
+    }
+
+    fn clear(&mut self) {
+        for n in &mut self.nics {
+            n.tx.clear();
+        }
+    }
+
+    fn rx(&mut self, i: usize, mac: Mac, mut p: PacketBuf) {
+        let ether = word(p.bytes(), 12).unwrap();
+        let dst = if ether == ARP {
+            BROADCAST
+        } else {
+            self.nics[i].mac
+        };
+        ethernet(&mut p, mac, dst, ether).unwrap();
+        self.nics[i].rx.push_back(p);
+        let now = self.r.now;
+        self.r.poll_step(&mut self.nics, now);
+    }
+}
+
+#[test]
+fn spoofed_openers_cannot_lock_a_port_forward() {
+    big(|| {
+        let (h, w): (IpAddr, IpAddr) = (H4.into(), W4.into());
+        let mut lab = Big::new();
+        lab.r.rules[0] = Some(Rule {
+            proto: TCP,
+            public: 443,
+            lan: h,
+            port: 8443,
+        });
+        let flood = |lab: &mut Big, from: u32| {
+            for n in from..from + 6000 {
+                let src: IpAddr = Ipv4Addr::from_bits(0x0b00_0000 + n).into();
+                lab.rx(0, GATE, tcp_at(src, w, (50000, 443), 2, 77, 0));
+                if lab.nics[1].tx.pop_front().is_some() {
+                    // The server answers every SYN. The spoofer never sees
+                    // that answer, so its "ACK" cannot acknowledge it.
+                    lab.rx(1, HOST, tcp_at(h, src, (8443, 50000), 0x12, 900, 78));
+                    lab.rx(0, GATE, tcp_at(src, w, (50000, 443), 0x10, 78, 0x4444_0000));
+                }
+                lab.clear();
+            }
+        };
+        flood(&mut lab, 0);
+        // A genuine client gets in at once, while every slot of the inbound
+        // share is held by a spoofed opener the server answered.
+        let client: IpAddr = Ipv4Addr::new(203, 0, 113, 7).into();
+        lab.rx(0, GATE, tcp_at(client, w, (51000, 443), 2, 100, 0));
+        assert_eq!(lab.nics[1].tx.len(), 1);
+        lab.rx(1, HOST, tcp_at(h, client, (8443, 51000), 0x12, 300, 101));
+        lab.rx(0, GATE, tcp_at(client, w, (51000, 443), 0x10, 101, 301));
+        lab.clear();
+        // Once established it is not displaced by more of the same.
+        flood(&mut lab, 6000);
+        lab.rx(0, GATE, tcp_at(client, w, (51000, 443), 0x18, 101, 301));
+        assert_eq!(lab.nics[1].tx.len(), 1);
+        assert!(lab.r.active_flows().0 <= 4097);
+        lab.r.nat.audit();
+    });
+}
+
+#[test]
+fn one_scanning_lan_host_cannot_starve_the_others() {
+    big(|| {
+        let mut lab = Big::new();
+        let other_ip = Ipv4Addr::new(192, 168, 100, 81);
+        let other: Mac = [2, 0, 0, 0, 0, 9];
+        lab.rx(1, other, arp_frame(other, other_ip, L4, None).unwrap());
+        lab.clear();
+        for n in 0..20_000u32 {
+            let dst = Ipv4Addr::from_bits(0x0800_0000 + n);
+            lab.rx(1, HOST, udp(H4.into(), dst.into(), 1000, 53, b"x").unwrap());
+        }
+        // The scanner recycles its own share of the table...
+        assert_eq!(lab.nics[0].tx.len(), 20_000);
+        assert_eq!(lab.r.active_flows().0, 4096);
+        lab.r.nat.audit();
+        lab.clear();
+        // ...and everyone else is unaffected.
+        for sport in 20_000..20_200 {
+            lab.rx(1, other, tcp(other_ip.into(), R4.into(), sport, 443, 2));
+        }
+        assert_eq!(lab.nics[0].tx.len(), 200);
+    });
+}
+
+/// The table hash before it was keyed, as an outsider could compute it.
+fn public_hash(proto: u8, lan: IpAddr, port: u16, remote: IpAddr, service: u16) -> usize {
+    let mut h = u64::from(proto) << 32 | u64::from(port) << 16 | u64::from(service);
+    for addr in [lan, remote] {
+        let n = match addr {
+            IpAddr::V4(a) => u128::from(a.to_bits()),
+            IpAddr::V6(a) => a.to_bits(),
+        };
+        for word in [(n >> 64) as u64, n as u64] {
+            h = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h ^= h >> 29;
+        }
+    }
+    h as usize
+}
+
+#[test]
+fn table_positions_cannot_be_aimed_from_outside() {
+    big(|| {
+        let mut lab = Big::new();
+        lab.r.rules[0] = Some(Rule {
+            proto: UDP,
+            public: 4500,
+            lan: H4.into(),
+            port: 4500,
+        });
+        let victim_ip = Ipv4Addr::new(192, 168, 100, 81);
+        let victim: Mac = [2, 0, 0, 0, 0, 9];
+        lab.rx(1, victim, arp_frame(victim, victim_ip, L4, None).unwrap());
+        lab.clear();
+        // 64 sources that used to land in the probe window of the victim's
+        // fixed-port flow, 192.168.100.81:500 -> 198.51.100.10:500.
+        let slot = public_hash(UDP, victim_ip.into(), 500, R4.into(), 500) % 16384;
+        let aimed: Vec<_> = (0..u32::MAX)
+            .flat_map(|host| {
+                (1024..1280u16).map(move |p| (Ipv4Addr::from_bits(0x0b00_0000 + host), p))
+            })
+            .filter(|(src, p)| public_hash(UDP, H4.into(), 4500, (*src).into(), *p) % 16384 == slot)
+            .take(64)
+            .collect();
+        for (src, sport) in &aimed {
+            lab.rx(
+                0,
+                GATE,
+                udp((*src).into(), W4.into(), *sport, 4500, b"x").unwrap(),
+            );
+        }
+        lab.clear();
+        lab.rx(
+            1,
+            victim,
+            udp(victim_ip.into(), R4.into(), 500, 500, b"ike").unwrap(),
+        );
+        assert_eq!(lab.nics[0].tx.len(), 1);
+    });
+    // Nor is the public port a fixed function of the LAN socket any more.
+    let port = |seed: u8| {
+        let mut lab = Lab::start(Config {
+            seed: [seed; 32],
+            ..config()
+        });
+        lab.tick(1000);
+        lab.neighbors();
+        (0..4u16)
+            .map(|n| {
+                lab.rx(1, udp(H4.into(), R4.into(), 4000 + n, 53, b"q").unwrap());
+                inspect(&lab.take(0)).1.src
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(port(1), port(1));
+    assert_ne!(port(1), port(2));
+}
+
+#[test]
+fn solicitation_flood_does_not_evict_gateways_in_use() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    // Both gateways carry traffic.
+    lab.rx(1, udp(H4.into(), R4.into(), 4000, 53, b"q").unwrap());
+    lab.rx(1, udp(H6.into(), R6.into(), 4000, 53, b"q").unwrap());
+    for n in 0..600u16 {
+        let [hi, lo] = n.to_be_bytes();
+        let mac: Mac = [2, 0, 0, 0x77, hi, lo];
+        rx_from(&mut lab, 0, mac, ns(link_local(mac), link_local(WAN), mac));
+    }
+    let cached = |ip: IpAddr| {
+        let cache = &lab.r.port(0).unwrap().cache;
+        cache.entries.iter().flatten().any(|e| e.ip == ip)
+    };
+    assert!(cached(G4.into()) && cached(link_local(GATE).into()));
+}
+
+#[test]
+fn advertisement_without_override_does_not_replace_a_known_neighbor() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    let thief: Mac = [2, 0, 0, 0, 0, 0x66];
+    let na = |flags: u8| {
+        let mut b = [0u8; 32];
+        b[0] = 136;
+        b[4] = flags;
+        put(&mut b, 8, &link_local(GATE).octets()).unwrap();
+        put(&mut b, 24, &[2, 1]).unwrap();
+        put(&mut b, 26, &thief).unwrap();
+        frame(link_local(GATE).into(), NODES.into(), ICMP6, 255, &b).unwrap()
+    };
+    rx_from(&mut lab, 0, thief, na(0));
+    lab.rx(1, udp(H6.into(), R6.into(), 4000, 53, b"q").unwrap());
+    assert_eq!(&lab.take(0).bytes()[..6], &GATE);
+}
+
+#[test]
+fn an_address_conflict_is_probed_again_once_the_claim_stops() {
+    let mut lab = Lab::start(config());
+    let squatter: Mac = [2, 0, 0, 0, 0, 0x66];
+    let mut na = [0u8; 32];
+    na[0] = 136;
+    na[4] = 0x20;
+    put(&mut na, 8, &link_local(WAN).octets()).unwrap();
+    put(&mut na, 24, &[2, 1]).unwrap();
+    put(&mut na, 26, &squatter).unwrap();
+    let claim = frame(link_local(squatter).into(), NODES.into(), ICMP6, 255, &na).unwrap();
+    rx_from(&mut lab, 0, squatter, claim);
+    for t in (1000..=59_000u64).step_by(1000) {
+        lab.tick(t);
+    }
+    assert_eq!(lab.r.port(0).unwrap().link.ready(), None);
+    for t in (60_000..=63_000u64).step_by(100) {
+        lab.tick(t);
+    }
+    assert_eq!(lab.r.port(0).unwrap().link.ready(), Some(link_local(WAN)));
+}
+
+#[test]
+fn router_solicitations_are_answered_to_the_solicitor_within_a_budget() {
+    let mut lab = Lab::new();
+    let rs = |src: Ipv6Addr| {
+        frame(
+            src.into(),
+            ROUTERS.into(),
+            ICMP6,
+            255,
+            &[133, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap()
+    };
+    for _ in 0..500 {
+        lab.rx(1, rs(link_local(HOST)));
+    }
+    assert_eq!(lab.nics[1].tx.len(), 16);
+    assert!(lab.nics[1].tx.iter().all(|p| p.bytes()[..6] == HOST));
+    lab.clear();
+    // From the unspecified address there is nobody to answer: at most one
+    // multicast advertisement, three seconds after the last.
+    for _ in 0..500 {
+        lab.rx(1, rs(Ipv6Addr::UNSPECIFIED));
+    }
+    lab.empty();
+    lab.tick(3900);
+    lab.empty();
+    lab.tick(4000);
+    assert_eq!(lab.nics[1].tx.len(), 1);
+    assert_eq!(lab.take(1).bytes()[0], 0x33);
+}
+
+fn ra(lifetime: u16, valid: u32) -> [u8; 48] {
+    let mut b = [0; 48];
+    b[0] = 134;
+    set16(&mut b, 6, lifetime).unwrap();
+    put(&mut b, 16, &[3, 4, 64, 0xc0]).unwrap();
+    set32(&mut b, 20, valid).unwrap();
+    put(
+        &mut b,
+        32,
+        &Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0).octets(),
+    )
+    .unwrap();
+    b
+}
+
+#[test]
+fn a_second_router_cannot_take_the_default_route_or_cut_the_address_lifetime() {
+    let mut lab = Lab::start(Config {
+        wan6: None,
+        ..config()
+    });
+    lab.tick(1000);
+    let (gw, rogue) = (link_local(GATE), link_local([2, 0, 0, 0, 0, 0x66]));
+    let from = |src: Ipv6Addr, b: &[u8]| frame(src.into(), NODES.into(), ICMP6, 255, b).unwrap();
+    lab.rx(0, from(gw, &ra(1800, 86_400)));
+    lab.tick(1100);
+    lab.tick(2100);
+    let addr = lab.r.port(0).unwrap().global.ready().expect("SLAAC");
+    // Another address on the link: neither the route nor the address moves.
+    rx_from(
+        &mut lab,
+        0,
+        [2, 0, 0, 0, 0, 0x66],
+        from(rogue, &ra(9000, 0)),
+    );
+    rx_from(&mut lab, 0, [2, 0, 0, 0, 0, 0x66], from(rogue, &ra(0, 0)));
+    assert_eq!(lab.r.gw6, Some(gw));
+    // Even in the router's name, a zero lifetime leaves two hours.
+    lab.rx(0, from(gw, &ra(1800, 0)));
+    lab.tick(lab.r.now + 7_100_000);
+    assert_eq!(lab.r.port(0).unwrap().global.ready(), Some(addr));
+    lab.tick(lab.r.now + 200_000);
+    assert_eq!(lab.r.port(0).unwrap().global.ready(), None);
+}
+
+#[test]
+fn a_lan_prefix_is_never_shared_with_the_wan() {
+    // Static LAN prefix as the fallback behind DHCPv6, WAN address by SLAAC.
+    let lan2: Mac = [2, 0, 0, 0, 0, 5];
+    let mut nics = [MockNic::new(WAN), MockNic::new(LAN), MockNic::new(lan2)];
+    let mut r = RouterEngine::<64>::new();
+    let cfg = Config {
+        dhcp6: true,
+        wan6: None,
+        ..config()
+    };
+    r.start(cfg, &nics, 0).unwrap();
+    let gw = link_local(GATE);
+    let mut now = 0;
+    let mut step =
+        |r: &mut RouterEngine<64>, nics: &mut [MockNic; 3], dt, wan_in: Option<PacketBuf>| {
+            now += dt;
+            if let Some(mut p) = wan_in {
+                let dst = ip6(p.bytes(), 38).unwrap();
+                let mac = if dst.is_multicast() {
+                    multicast_mac(dst)
+                } else {
+                    WAN
+                };
+                ethernet(&mut p, GATE, mac, V6).unwrap();
+                nics[0].rx.push_back(p);
+            }
+            r.poll_step(nics, now);
+            let out: Vec<PacketBuf> = nics[0].tx.drain(..).collect();
+            out
+        };
+    step(&mut r, &mut nics, 0, None);
+    step(&mut r, &mut nics, 1000, None);
+    let sent = step(&mut r, &mut nics, 100, None);
+    let sol = sent.iter().find(|p| is_udp(p, 546, 547)).expect("solicit");
+    // A node on the WAN link delegates some other prefix for four seconds...
+    let other = Ipv6Addr::new(0x2001, 0xdb8, 5, 0, 0, 0, 0, 0);
+    let send = |b: &[u8]| udp(gw.into(), link_local(WAN).into(), 547, 546, b).unwrap();
+    let advert = dhcp6_msg(2, &sol.bytes()[63..66], 0, other, 4, 4);
+    let sent = step(&mut r, &mut nics, 0, Some(send(&advert)));
+    let request = sent.iter().find(|p| is_udp(p, 546, 547)).expect("request");
+    let reply = dhcp6_msg(7, &request.bytes()[63..66], 0, other, 4, 4);
+    step(&mut r, &mut nics, 0, Some(send(&reply)));
+    assert_eq!(r.prefix, Some((other, 64)));
+    // ...and meanwhile advertises a /64 inside the static fallback prefix.
+    let mut b = ra(9000, u32::MAX);
+    put(&mut b, 32, &L6.octets()).unwrap();
+    let advertisement = frame(gw.into(), NODES.into(), ICMP6, 255, &b).unwrap();
+    step(&mut r, &mut nics, 100, Some(advertisement));
+    for _ in 0..80 {
+        step(&mut r, &mut nics, 100, None);
+    }
+    // Back on the static prefix, the WAN holds no address inside it, and
+    // traffic between the LANs stays on the LANs.
+    assert_eq!(r.prefix, Some((L6, 56)));
+    assert_eq!(r.port(1).unwrap().global.ready(), Some(L6));
+    assert!(
+        r.port(0)
+            .unwrap()
+            .global
+            .ready()
+            .is_none_or(|a| !prefix6(a, L6, 56))
+    );
+    let peer: Mac = [2, 0, 0, 0, 0, 6];
+    let src = Ipv6Addr::new(0x2001, 0xdb8, 2, 1, 0, 0, 0, 9);
+    let mut p = udp(src.into(), H6.into(), 4000, 445, b"internal").unwrap();
+    ethernet(&mut p, peer, lan2, V6).unwrap();
+    for n in &mut nics {
+        n.tx.clear();
+    }
+    nics[2].rx.push_back(p);
+    r.poll_step(&mut nics, now);
+    assert!(nics[0].tx.is_empty());
+    let query = nics[1].tx.pop_front().expect("resolved on the LAN");
+    assert_eq!(
+        (inspect(&query).1.flags, ip6(query.bytes(), 62)),
+        (135, Some(H6))
+    );
+}
+
+#[test]
+fn a_withheld_command_expires_and_hello_replay_is_rate_limited() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    let pkt = |b: &[u8]| udp(H4.into(), L4.into(), 17000, MANAGEMENT_PORT, b).unwrap();
+    // The request of one CLI run is held back in transit...
+    lab.issue(EPOCH + 1);
+    let add = request(EPOCH + 1, "ADD_PORT_FWD TCP 22 192.168.100.80 22");
+    lab.issue(EPOCH + 2);
+    let stats = request(EPOCH + 2, "STATS");
+    // ...and is no longer a command once its grant has lapsed. Three
+    // seconds on a grant still stands; four seconds after issue it does not.
+    lab.tick(lab.r.now + 3000);
+    lab.neighbors();
+    lab.rx(1, pkt(&stats));
+    lab.take(1);
+    lab.issue(EPOCH + 3);
+    let late = request(EPOCH + 3, "ADD_PORT_FWD TCP 22 192.168.100.80 22");
+    lab.tick(lab.r.now + 4001);
+    lab.neighbors();
+    lab.rx(1, pkt(&add));
+    lab.rx(1, pkt(&late));
+    lab.empty();
+    assert!(lab.r.rules.iter().all(Option::is_none));
+    // One sniffed HELLO, replayed: a burst of sixteen, refilled over time.
+    let sniffed = mgmt::hello(&[42; 32], &[9; 16]);
+    let before = lab.r.issued;
+    for _ in 0..1000 {
+        lab.rx(1, pkt(&sniffed));
+    }
+    assert_eq!(lab.r.issued - before, 16);
+    lab.tick(lab.r.now + 1000);
+    for _ in 0..1000 {
+        lab.rx(1, pkt(&sniffed));
+    }
+    assert_eq!(lab.r.issued - before, 16 + 16);
+    lab.clear();
+    // The administrator is served as soon as a token is back.
+    lab.tick(lab.r.now + 20);
+    assert_eq!(lab.command(lab.r.issued + 1, "STATS")[..6], *b"nat44=");
+}
+
+#[test]
+fn an_all_zero_echo_reply_carries_a_valid_checksum() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    // Identifier 0, sequence 0, no payload.
+    let ping =
+        |dst: Ipv4Addr| frame(H4.into(), dst.into(), ICMP, 64, &[8, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    lab.rx(1, ping(L4));
+    assert_eq!(inspect(&lab.take(1)).1.flags, 0);
+    lab.rx(1, ping(R4));
+    let [hi, lo] = inspect(&lab.take(0)).1.src.to_be_bytes();
+    let reply = frame(R4.into(), W4.into(), ICMP, 64, &[0, 0, 0, 0, hi, lo, 0, 0]).unwrap();
+    lab.rx(0, reply);
+    let back = lab.take(1);
+    assert_eq!(inspect(&back).1.flags, 0);
+    assert_eq!(&back.bytes()[34..], &[0, 0, 0xff, 0xff, 0, 0, 0, 0]);
+}
+
+#[test]
+fn a_lan_subnet_source_on_the_wan_is_dropped_whatever_the_host_part() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    assert_eq!(
+        lab.command(EPOCH + 1, "ADD_PORT_FWD UDP 4500 192.168.100.80 4500"),
+        b"OK\n"
+    );
+    for host in [0, 81, 255] {
+        let src = Ipv4Addr::new(192, 168, 100, host);
+        lab.rx(0, udp(src.into(), W4.into(), 4000, 4500, b"x").unwrap());
+        lab.empty();
+    }
+    lab.rx(0, udp(R4.into(), W4.into(), 4000, 4500, b"x").unwrap());
+    lab.take(1);
+}
+
+#[test]
+fn an_icmp6_error_must_come_from_the_host_the_quoted_packet_reached() {
+    let lan2: Mac = [2, 0, 0, 0, 0, 5];
+    let peer: Mac = [2, 0, 0, 0, 0, 6];
+    let mut nics = [MockNic::new(WAN), MockNic::new(LAN), MockNic::new(lan2)];
+    let mut r = RouterEngine::<64>::new();
+    r.start(config(), &nics, 0).unwrap();
+    r.poll_step(&mut nics, 0);
+    r.poll_step(&mut nics, 1000);
+    let rx = |r: &mut RouterEngine<64>,
+              nics: &mut [MockNic; 3],
+              i: usize,
+              mac: Mac,
+              mut p: PacketBuf| {
+        let dst = ip6(p.bytes(), 38).filter(|a| a.is_multicast());
+        let to = dst.map_or(nics[i].mac, multicast_mac);
+        ethernet(&mut p, mac, to, V6).unwrap();
+        nics[i].rx.push_back(p);
+        r.poll_step(nics, 1000);
+    };
+    rx(&mut r, &mut nics, 0, GATE, ns(link_local(GATE), W6, GATE));
+    rx(&mut r, &mut nics, 1, HOST, ns(H6, L6, HOST));
+    // A host on the first LAN has a flow to a remote peer.
+    rx(
+        &mut r,
+        &mut nics,
+        1,
+        HOST,
+        udp(H6.into(), R6.into(), 4000, 53, b"q").unwrap(),
+    );
+    rx(
+        &mut r,
+        &mut nics,
+        0,
+        GATE,
+        udp(R6.into(), H6.into(), 53, 4000, b"a").unwrap(),
+    );
+    let delivered = nics[1].tx.pop_back().unwrap();
+    for n in &mut nics {
+        n.tx.clear();
+    }
+    let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0];
+    body.extend_from_slice(&delivered.bytes()[14..]);
+    // Another host, on the other LAN, reports that packet as undeliverable.
+    let other = Ipv6Addr::new(0x2001, 0xdb8, 2, 1, 0, 0, 0, 9);
+    rx(
+        &mut r,
+        &mut nics,
+        2,
+        peer,
+        frame(other.into(), R6.into(), ICMP6, 64, &body).unwrap(),
+    );
+    assert!(nics[0].tx.is_empty());
+    // The host it was addressed to may.
+    rx(
+        &mut r,
+        &mut nics,
+        1,
+        HOST,
+        frame(H6.into(), R6.into(), ICMP6, 64, &body).unwrap(),
+    );
+    assert_eq!(inspect(&nics[0].tx.pop_front().unwrap()).1.flags, 1);
+}
+
+#[test]
+fn the_icmp_error_budget_of_one_port_does_not_silence_another() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    assert_eq!(
+        lab.command(EPOCH + 1, "ADD_PORT_FWD UDP 4500 192.168.100.80 4500"),
+        b"OK\n"
+    );
+    lab.tick(lab.r.now + 100);
+    let expiring = |src: IpAddr, dst: IpAddr, dport: u16| {
+        let u = udp(src, dst, 4000, dport, b"x").unwrap();
+        frame(src, dst, UDP, 1, &u.bytes()[34..]).unwrap()
+    };
+    for _ in 0..40 {
+        lab.rx(1, expiring(H4.into(), R4.into(), 53));
+    }
+    assert_eq!(lab.nics[1].tx.len(), 16);
+    lab.rx(0, expiring(R4.into(), W4.into(), 4500));
+    assert_eq!(inspect(&lab.take(0)).1.flags, 11);
+}
+
+#[test]
+fn a_declined_address_is_set_aside() {
+    let mut lab = Lab::new();
+    let message = |kind: u8, requested: Option<Ipv4Addr>| {
+        let mut b = vec![0u8; 240];
+        b[..3].copy_from_slice(&[1, 1, 6]);
+        b[28..34].copy_from_slice(&HOST);
+        b[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        b.extend_from_slice(&[53, 1, kind]);
+        if let Some(a) = requested {
+            b.extend_from_slice(&[50, 4]);
+            b.extend_from_slice(&a.octets());
+        }
+        b.push(255);
+        let (any, all) = (Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
+        udp(any.into(), all.into(), 68, 67, &b).unwrap()
+    };
+    lab.rx(1, message(1, None));
+    let offered = ip4(lab.take(1).bytes(), 58).unwrap();
+    lab.rx(1, message(3, Some(offered)));
+    assert_eq!(lab.take(1).bytes()[284], 5);
+    // The client finds the address already in use on the LAN.
+    lab.rx(1, message(4, Some(offered)));
+    lab.empty();
+    lab.rx(1, message(1, None));
+    assert_ne!(ip4(lab.take(1).bytes(), 58).unwrap(), offered);
+    lab.rx(1, message(3, Some(offered)));
+    assert_eq!(lab.take(1).bytes()[284], 6, "not while it is set aside");
+    lab.tick(lab.r.now + 601_000);
+    lab.clear();
+    lab.rx(1, message(3, Some(offered)));
+    assert_eq!(
+        lab.take(1).bytes()[284],
+        5,
+        "available again ten minutes on"
+    );
+}
+
+#[test]
+fn validation_covers_every_lan_a_pinned_box_will_create() {
+    let three = "ports=02:00:00:00:00:01,02:00:00:00:00:02,02:00:00:00:00:05\n";
+    let parse = |text: &str| Config::parse(text).unwrap();
+    // The second LAN would be 192.169.0.1, and the third NIC is pinned.
+    assert!(parse("lan=192.168.255.1").validate().is_ok());
+    assert!(
+        parse(&[three, "lan=192.168.255.1"].concat())
+            .validate()
+            .is_err()
+    );
+    assert!(parse("lan=192.168.255.1").validate_for(3).is_err());
+    let wan = "lan=192.168.100.1\nwan=192.168.101.2/24,192.168.101.1";
+    assert!(parse(wan).validate().is_ok());
+    assert!(parse(&[three, wan].concat()).validate().is_err());
+}
+
+#[test]
+fn siphash_2_4_reference_vectors() {
+    let key = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
+    let word = |n: u64| u64::from_le_bytes(core::array::from_fn(|i| (n * 8) as u8 + i as u8));
+    assert_eq!(crypto::siphash(key, []), 0x726f_db47_dd0e_0e31);
+    assert_eq!(crypto::siphash(key, [word(0)]), 0x93f5_f579_9a93_2462);
+    assert_eq!(
+        crypto::siphash(key, [word(0), word(1)]),
+        0x3f2a_cc7f_57c2_9bdb
+    );
+    let five = core::array::from_fn::<u64, 5, _>(|i| word(i as u64));
+    assert_eq!(crypto::siphash(key, five), 0x0e3e_a96b_5304_a7d0);
+}

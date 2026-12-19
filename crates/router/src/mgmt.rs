@@ -9,6 +9,14 @@ use crate::packet::{TCP, UDP, put, read};
 
 pub const MAX_TEXT: usize = 1200;
 pub const MAX_MESSAGE: usize = MAX_TEXT + 25;
+/// Nonce grants: a burst of 16, then one per 20 ms, each good for four
+/// seconds. At most 216 are outstanding, so the 256 recorded issue times
+/// always include every grant still valid, and a replayed HELLO cannot
+/// spend the 2^32 nonces of a boot in under two and a half years.
+pub(crate) const GRANT_BURST: u8 = 16;
+const GRANT_INTERVAL: u64 = 20;
+const GRANT_TTL: u64 = 4000;
+const _: () = assert!(GRANT_BURST as u64 + GRANT_TTL / GRANT_INTERVAL < 256);
 const VERSION: u8 = 1;
 const HELLO: u8 = 2;
 const HELLO_LEN: usize = 41;
@@ -141,14 +149,31 @@ impl<const N: usize> RouterEngine<N> {
             if nonce == u64::MAX || nonce >> 32 != u64::from(self.cfg.epoch) {
                 return None;
             }
+            let refill = self.now.saturating_sub(self.grant_refill) / GRANT_INTERVAL;
+            let tokens = u64::from(self.grant_tokens).saturating_add(refill);
+            self.grant_refill = self
+                .grant_refill
+                .saturating_add(refill.saturating_mul(GRANT_INTERVAL));
+            self.grant_tokens = tokens.min(u64::from(GRANT_BURST)) as u8;
+            self.grant_tokens = self.grant_tokens.checked_sub(1)?;
             self.issued = nonce;
+            *self.grants.get_mut(nonce as u8 as usize)? = self.now;
             put(out, 0, &grant(&key, nonce, &self.cfg.boot_salt, &challenge))?;
             return Some(HELLO_LEN);
         }
         let mut msg = [0; MAX_MESSAGE];
         put(&mut msg, 0, data)?;
         let (seq, plain) = open(&key, Direction::Request, msg.get_mut(..data.len())?)?;
-        if seq <= self.last_nonce || seq > self.issued {
+        // A grant is good once, in order, and only for a short while: a
+        // command withheld on the way cannot be delivered at a later date.
+        if seq <= self.last_nonce
+            || seq > self.issued
+            || self.issued.wrapping_sub(seq) >= 256
+            || self
+                .now
+                .saturating_sub(*self.grants.get(seq as u8 as usize)?)
+                > GRANT_TTL
+        {
             return None;
         }
         self.last_nonce = seq;

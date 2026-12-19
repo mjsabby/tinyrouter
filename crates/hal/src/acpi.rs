@@ -4,6 +4,8 @@ pub(crate) struct Topology {
     pub pci: Bus,
     pub pm: Option<u16>,
     pub hpet: Option<u64>,
+    /// FADT reset register (I/O port, value), when it is that simple.
+    pub reset: Option<(u16, u8)>,
     pub remappers: Remappers,
 }
 
@@ -143,6 +145,7 @@ impl Map<'_> {
             pci: Bus::legacy(),
             pm: None,
             hpet: None,
+            reset: None,
             remappers: Remappers::default(),
         };
         for address in root.get(36..)?.chunks_exact(stride) {
@@ -151,7 +154,17 @@ impl Map<'_> {
             } else {
                 u64::from(u32_at(address, 0)?)
             };
-            let Some(b) = self.table(a) else { continue };
+            let Some(b) = self.table(a) else {
+                // A remapping table that fails its length or checksum leaves
+                // the state of the IOMMU unknown: treat it as active.
+                if self
+                    .region(a, 4)
+                    .is_some_and(|sig| matches!(sig, b"DMAR" | b"IVRS"))
+                {
+                    topology.remappers.invalid = true;
+                }
+                continue;
+            };
             match b.get(..4)? {
                 sig @ (b"DMAR" | b"IVRS") => {
                     if topology.remappers.collect(b, sig == b"DMAR").is_none() {
@@ -159,7 +172,9 @@ impl Map<'_> {
                     }
                 }
                 b"MCFG" => {
-                    for entry in b.get(44..)?.as_chunks::<16>().0 {
+                    // A truncated table must not discard what the walk has
+                    // already found, remapping units included.
+                    for entry in b.get(44..).unwrap_or_default().as_chunks::<16>().0 {
                         let segment = u16::from_le_bytes(get(entry, 8)?);
                         topology.pci.add(
                             u64_at(entry, 0)?,
@@ -176,6 +191,13 @@ impl Map<'_> {
                         .or_else(|| u32_at(b, 76).map(u64::from))
                         .and_then(|v| u16::try_from(v).ok())
                         .filter(|p| *p != 0);
+                    // RESET_REG_SUP, and a byte-wide register in I/O space.
+                    if u32_at(b, 112).is_some_and(|flags| flags & (1 << 10) != 0)
+                        && get::<3>(b, 116) == Some([1, 8, 0])
+                    {
+                        let port = u64_at(b, 120).and_then(|a| u16::try_from(a).ok());
+                        topology.reset = port.filter(|p| *p != 0).zip(b.get(128).copied());
+                    }
                 }
                 b"HPET" if b.get(40) == Some(&0) => topology.hpet = u64_at(b, 44),
                 _ => {}

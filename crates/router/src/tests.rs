@@ -31,6 +31,7 @@ fn config() -> Config {
         dhcp6: false,
         key: Some([42; 32]),
         boot_salt: SALT,
+        seed: [0x5e; 32],
         epoch: 15,
         ..Config::default()
     }
@@ -222,6 +223,15 @@ fn echo(src: IpAddr, dst: IpAddr, id: u16, reply: bool) -> PacketBuf {
 fn interface_pinning_refuses_reordered_or_missing_devices() {
     let cfg = Config::parse("ports=02:00:00:00:00:01,02:00:00:00:00:02").unwrap();
     let mut r = RouterEngine::<8>::new();
+    assert!(
+        r.start(cfg, &[MockNic::new(WAN), MockNic::new(LAN)], 0)
+            .is_err(),
+        "no start without boot entropy"
+    );
+    let cfg = Config {
+        seed: [1; 32],
+        ..cfg
+    };
     assert!(
         r.start(cfg, &[MockNic::new(LAN), MockNic::new(WAN)], 0)
             .is_err()
@@ -491,6 +501,7 @@ fn icmp4_pmtu_requires_active_tuple_and_translates_quoted_headers_both_ways() {
 #[test]
 fn unanswered_forwards_expire_and_cannot_use_all_outbound_slots() {
     let mut t = Table::<8>::new();
+    let quiet = Segment::default();
     let mut key = Key {
         lan: H6.into(),
         port: 53,
@@ -498,19 +509,26 @@ fn unanswered_forwards_expire_and_cannot_use_all_outbound_slots() {
         service: 1,
         proto: UDP,
     };
-    t.admit(key, 0, 0, false, Some(0)).unwrap();
-    t.admit(key, 9000, 0, false, None).unwrap();
+    t.admit(key, 0, quiet, false, Some(0)).unwrap();
+    t.admit(key, 9000, quiet, false, None).unwrap();
     key.service = 2;
-    t.admit(key, 9000, 0, false, Some(0)).unwrap();
-    t.admit(key, 9001, 0, true, Some(0)).unwrap();
+    t.admit(key, 9000, quiet, false, Some(0)).unwrap();
+    t.admit(key, 9001, quiet, true, Some(0)).unwrap();
+    // The inbound quarter is spent. A third opener does not get a third
+    // slot: it takes the place of the one that was never answered.
     key.service = 3;
-    assert_eq!(t.admit(key, 9002, 0, false, Some(0)), None);
+    t.admit(key, 9002, quiet, false, Some(0)).unwrap();
+    assert!(!t.contains(Key { service: 1, ..key }, 9002));
+    assert!(t.contains(Key { service: 2, ..key }, 9002));
+    assert_eq!(t.active(9002), 2);
     key.port = 1234;
-    t.admit(key, 9002, 0, true, Some(0)).unwrap();
-    t.sweep(10001);
-    assert_eq!(t.active(10001), 2);
+    t.admit(key, 9002, quiet, true, Some(0)).unwrap();
+    t.sweep(19_002);
+    assert_eq!(t.active(19_002), 2);
     key.port = 53;
-    t.admit(key, 10002, 0, false, Some(0)).unwrap();
+    key.service = 4;
+    t.admit(key, 19_003, quiet, false, Some(0)).unwrap();
+    assert_eq!(t.active(19_003), 3);
 }
 
 #[test]
@@ -897,6 +915,13 @@ fn inbound_rules_do_not_install_state_for_expired_packets() {
     lab.empty();
 }
 
+fn flags(flags: u8) -> Segment {
+    Segment {
+        flags,
+        ..Segment::default()
+    }
+}
+
 #[test]
 fn tcp_phases_tombstones_and_saturation() {
     let mut flows = Table::<2>::new();
@@ -907,20 +932,36 @@ fn tcp_phases_tombstones_and_saturation() {
         service: 80,
         proto: TCP,
     };
-    assert_eq!(flows.admit(k, 0, 16, true, Some(0)), None);
-    flows.admit(k, 0, 2, true, Some(0)).unwrap();
-    flows.admit(k, 1, 0x12, false, None).unwrap();
-    flows.admit(k, 2, 16, true, None).unwrap();
+    let establish = |flows: &mut Table<2>, k: Key, t: u64| {
+        flows.admit(k, t, flags(2), true, Some(0))?;
+        flows.admit(k, t + 1, flags(0x12), false, None)?;
+        flows.admit(k, t + 2, flags(16), true, None)
+    };
+    assert_eq!(flows.admit(k, 0, flags(16), true, Some(0)), None);
+    establish(&mut flows, k, 0).unwrap();
     assert!(flows.contains(k, 3_600_001));
     assert!(!flows.contains(k, 3_600_002));
-    flows.admit(k, 3, 1, true, None).unwrap();
+    // One side closing does not end the flow. Both do.
+    flows.admit(k, 3, flags(0x11), true, None).unwrap();
+    assert!(flows.contains(k, 30_004));
+    flows.admit(k, 4, flags(0x11), false, None).unwrap();
+    assert!(flows.contains(k, 30_003) && !flows.contains(k, 30_004));
+    let first = k;
     k.port += 1;
-    flows.admit(k, 4, 2, true, Some(0)).unwrap();
+    let second = k;
+    establish(&mut flows, k, 5).unwrap();
+    // A closing or half-open flow gives way to a new one. Established
+    // flows never do: with only those left, the table is full.
     k.port += 1;
-    assert!(flows.admit(k, 5, 2, true, Some(0)).is_none());
-    flows.admit(k, 30_003, 2, true, Some(0)).unwrap();
+    establish(&mut flows, k, 8).unwrap();
+    assert!(!flows.contains(first, 8) && flows.contains(second, 8));
+    k.port += 1;
+    assert!(flows.admit(k, 11, flags(2), true, Some(0)).is_none());
+    // An idle flow's slot is reused once it has expired.
+    flows.admit(k, 3_600_008, flags(2), true, Some(0)).unwrap();
+    assert!(!flows.contains(second, 3_600_008));
     k.port -= 1;
-    assert!(flows.contains(k, 30_003));
+    assert!(flows.contains(k, 3_600_008));
 }
 
 fn hex(s: &str) -> Vec<u8> {
@@ -1186,3 +1227,6 @@ fn dhcp6_pd_and_ra_install_then_expire_native_routes() {
     lab.tick(13000);
     assert!(lab.r.gw6.is_none());
 }
+
+mod fuzz;
+mod hardening;

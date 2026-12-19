@@ -89,6 +89,21 @@ Set `dhcp4` or `dhcp6` false to suppress that DHCP client. LANs use successive
 /64s of the delegation with router host ID 1; a /64 provides just one LAN.
 The upstream router must route the delegated or static prefix here.
 
+The WAN link is not trusted further than these protocols require:
+
+- Transaction IDs come from boot entropy. DHCPv6 is heard only from a
+  link-local server or relay, on the WAN's link-local address.
+- A DHCPv4 renewal is answered at the leased address and cannot move it.
+  With a static `wan=` beside `dhcp4=true`, only broadcast replies are
+  accepted, so the server or relay must honor the broadcast flag. Set
+  `dhcp4=false` or `dhcp6=false` where no server is expected.
+- No lease or delegation is trusted for more than seven days without the
+  server confirming it. The static values then return.
+- One discovered default router is kept until it expires or withdraws.
+  Its advertisements cannot cut the remaining lifetime of the WAN address
+  below two hours, and no WAN address is accepted inside a LAN prefix.
+- A duplicate-address conflict is probed again every minute.
+
 Only basic untagged Ethernet, ARP, IPv4/IPv6, ICMP, TCP, UDP and the
 documented control protocols are supported. IPv4 options, IPv4 fragments
 and IPv6 extension headers (including fragments) are not forwarded. The
@@ -97,9 +112,16 @@ silent; translated return traffic and explicit forwards go to LAN hosts,
 never to a local TCP stack. NAT44 gives a LAN socket one public port across
 peers but restricts replies to active remote endpoints. Both families
 deny new WAN flows by default and check quoted flows in related ICMP
-errors, including path MTU reports. Each family has 16,384 state slots
-with bounded probing; new inbound flows can use at most a quarter, and
-unanswered inbound flows expire after 10 seconds. Saturation drops new traffic.
+errors, including path MTU reports. Each family has 16,384 state slots,
+placed by a hash keyed at boot, with bounded probing. New inbound flows
+together, and each LAN host, can hold at most a quarter, and unanswered
+inbound flows expire after 10 seconds. When a share or a probe window is
+full, the least recently active flow that is not established gives way.
+Established flows are never displaced; with only those left, new traffic
+is dropped. A TCP flow is established once the initiator acknowledges the
+responder's SYN and closes when both sides have sent FIN. The LAN host is
+believed about its own connection; a reset or FIN from the WAN counts only
+if its sequence number fits what the LAN host has acknowledged.
 Queues, neighbor caches, unresolved packets and DHCP pools are also bounded.
 
 ## Management
@@ -144,7 +166,11 @@ with the client challenge under `HChaCha20(PSK, boot_salt)` with domain 3.
 Both tags use empty plaintext. The latter key also protects version 1
 traffic. A fresh boot salt prevents reuse even if NVRAM is cleared. No
 counter file or manual epoch entry is needed. Serialize commands; a newer
-command arriving first invalidates older outstanding nonces. Never resume
+command arriving first invalidates older outstanding nonces. An issued
+nonce lapses after four seconds, so a command held back in transit cannot
+be delivered later. Nonces are issued in a burst of 16 and then 50 per
+second, which keeps a replayed HELLO from using up a boot's supply; the
+CLI repeats its HELLO up to three times, a second apart. Never resume
 an appliance from a memory snapshot; that can roll back both salt and
 counter. This is a project-specific protocol, not an audited standard.
 
@@ -162,19 +188,44 @@ over both families, checks TCP silence, exercises COM1 and the real UDP
 CLI, then boots again with legacy PCI and the same NVRAM to check replay rejection.
 `cargo xtask test-qemu --features bringup-diag` also checks serial traces.
 
+`cargo test --locked` replays, in `crates/router/src/tests/hardening.rs`,
+each attack an adversarial review found, and runs a short pass of the
+fuzzer in `tests/fuzz.rs`. That fuzzer asserts that WAN input alone never
+creates state or reaches a LAN, that a LAN host receives only what it
+asked for, and that every frame sent is well formed. For a long run:
+
+```sh
+FUZZ_ITERS=4000000 FUZZ_SEEDS=6 cargo test --locked --release -p router fuzz
+```
+
+Failure handling, none of which the QEMU suite or any hardware has
+exercised yet:
+
+- A panic prints to COM1 and restarts the machine after five seconds.
+- A startup stop (`HALT:`) or a failure before ExitBootServices restarts
+  it after 30 seconds. Control never returns to the boot manager, whose
+  next option could be a network boot on the WAN. Disable network boot in
+  firmware setup all the same.
+- A restart tries the ACPI reset register, port 0xCF9, the keyboard
+  controller, UEFI ResetSystem and finally a triple fault.
+- A port whose controller fails to restart is retried every 5 to 60
+  seconds instead of staying offline.
+- There is still no hardware watchdog and no exception handler of its
+  own. A hang or a CPU exception is not recovered.
+
 1. Use a spare isolated machine with x86-64 UEFI, stable TSC, COM1 and
    two supported NICs. Confirm identity-mapped coherent DMA below 4 GiB,
    firmware UC mappings for PCI MMIO and no active remapping of DMA
    addresses. The HAL retains UEFI page tables, not UEFI services. It stops
    on active DMA remapping detected via DMAR/IVRS rather than disabling
-   protection. There is no IOMMU isolation. Configured images require
-   writable UEFI variables and EFI RNG or RDSEED/RDRAND.
+   protection. There is no IOMMU isolation. Every image requires EFI RNG
+   or RDSEED/RDRAND; configured images also require writable UEFI variables.
 2. Build `cargo xtask image --config config --features bringup-diag`.
    Boot the raw image on disposable media with the production WAN
    disconnected. Check the watchdog/UEFI banner, TSC rate, exit success,
    PCI IDs, BARs, MACs, link state and `router ready`. Realtek MAC revision
    IDs select the PHY transport and queue settings. Unknown and DASH-managed
-   DP/EP revisions are refused. No vendor PHY patches are loaded.
+   revisions (8168DP/EP, 8125BP) are refused. No vendor PHY patches are loaded.
 3. Validate each NIC revision separately: negotiate all required speeds,
    bring links down and up, check multicast NS/NA, router discovery,
    duplicate addresses, DHCP renewal/rebind/expiry and upstream prefix
@@ -184,7 +235,9 @@ CLI, then boots again with legacy PCI and the same NVRAM to check replay rejecti
    table saturation, sustained bidirectional load, idle wake-up and reset.
    Check ASPM and EEE remain disabled on I225/I226.
 5. Verify encrypted management only on LAN, replay rejection after a
-   power cycle, console fallback and a recovery procedure. Remove
+   power cycle, console fallback and a recovery procedure. Check that
+   `reboot` restarts this board, and that pulling a cable under load and
+   reconnecting it brings the port back. Remove
    `bringup-diag` before deployment: synchronous UART tracing exposes
    header bytes and reduces throughput.
 

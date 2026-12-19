@@ -14,6 +14,7 @@ pub use engine::{PortStats, RouterEngine, Stats};
 pub use packet::{FRAME_SIZE, Mac, PacketBuf};
 
 pub const MAX_PORTS: usize = 4;
+const MAX_LANS: usize = MAX_PORTS - 1;
 pub const MANAGEMENT_PORT: u16 = 51800;
 
 #[allow(
@@ -50,14 +51,31 @@ pub struct Config {
     pub key: Option<[u8; 32]>,
     /// Fresh random input for HChaCha20. Never stored in the image.
     pub boot_salt: [u8; 16],
+    /// Secret per-boot entropy behind transaction IDs and table hashing.
+    /// Never stored in the image, and required to start.
+    pub seed: [u8; 32],
     /// Upper 32 bits of the management nonce; must change on every boot.
     pub epoch: u32,
 }
 
 impl Config {
+    /// Router address of the nth LAN: consecutive /24s from `lan`.
+    pub(crate) fn lan_at(&self, n: usize) -> Option<Ipv4Addr> {
+        let offset = u32::try_from(n).ok()?.checked_mul(256)?;
+        let a = Ipv4Addr::from_bits(self.lan.to_bits().checked_add(offset)?);
+        (a.is_private() && engine::host4(a, 24, a)).then_some(a)
+    }
+
+    /// Without a pinned port list the number of LANs is known only at boot;
+    /// `validate_for` checks what a box with more NICs would make of it.
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_for(self.ports.iter().flatten().count())
+    }
+
+    pub fn validate_for(&self, ports: usize) -> Result<(), &'static str> {
         use packet::{prefix4, prefix6, routable6, unicast4};
-        if !self.lan.is_private() || !engine::host4(self.lan, 24, self.lan) {
+        let lans = ports.saturating_sub(1).clamp(1, MAX_LANS);
+        if (0..lans).any(|n| self.lan_at(n).is_none()) {
             return Err("LAN must be an RFC1918 /24 host");
         }
         if !self.dns.into_iter().all(unicast4) || !routable6(self.dns6) {
@@ -68,7 +86,9 @@ impl Config {
                 || !engine::host4(a, len, a)
                 || !engine::host4(a, len, g)
                 || a == g
-                || prefix4(self.lan, a, len.min(24))
+                || (0..lans)
+                    .filter_map(|n| self.lan_at(n))
+                    .any(|lan| prefix4(lan, a, len.min(24)))
         }) {
             return Err("invalid or overlapping WAN network");
         }
@@ -179,6 +199,7 @@ impl Config {
         request_na: false,
         key: None,
         boot_salt: [0; 16],
+        seed: [0; 32],
         epoch: 0,
     };
 }

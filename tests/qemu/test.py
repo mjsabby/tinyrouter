@@ -199,6 +199,9 @@ def management(lan, root, epoch, client, dst, cmd):
         with subprocess.Popen(args, stdout=subprocess.PIPE) as cli:
             for version in [2, 1]:
                 data, peer = bridge.recvfrom(1500)
+                while version == 1 and data[0] == 2:
+                    # The CLI repeats its HELLO when a grant is slow to arrive.
+                    data, peer = bridge.recvfrom(1500)
                 assert data[0] == version
                 if version == 1:
                     assert len(data) == 25 + len(cmd.encode())
