@@ -10,8 +10,8 @@ use router::{Mac, PacketBuf};
 
 const RDBAL: usize = 0x2800;
 const TDBAL: usize = 0x3800;
-const RDT: usize = RDBAL + 0x18;
-const TDT: usize = TDBAL + 0x18;
+pub const RDT: usize = RDBAL + 0x18;
+pub const TDT: usize = TDBAL + 0x18;
 const RESET: u32 = 1 << 26;
 const RCTL: usize = 0x100;
 const TCTL: usize = 0x400;
@@ -41,6 +41,14 @@ pub fn program(regs: &Mmio, base: usize, addr: u64) {
 pub fn rearm(r: &Rings, i: usize) {
     let addr = r.rx.buffer(i);
     r.rx.write(i, [addr as u32, (addr >> 32) as u32, 0, 0]);
+}
+
+pub fn recycle(r: &mut Rings, eop: bool) {
+    r.split = !eop;
+    rearm(r, r.head);
+    // RDT names the last rearmed slot, including discarded fragments.
+    r.rx_pending = Some(r.head as u32);
+    r.head = next(r.head);
 }
 
 /// Neither wait is a reason to give up: like the reference driver, go on
@@ -122,7 +130,7 @@ pub fn init(regs: &Mmio, r: &Rings, chip: Chip, device: &mut Device) -> Result<M
     Ok(addr)
 }
 
-pub fn receive(regs: &Mmio, r: &mut Rings) -> Option<PacketBuf> {
+pub fn receive(r: &mut Rings, pkt: &mut PacketBuf) -> Option<()> {
     let i = r.head;
     let status = r.rx.read(i, 3);
     if status & 1 == 0 {
@@ -130,26 +138,19 @@ pub fn receive(regs: &Mmio, r: &mut Rings) -> Option<PacketBuf> {
     }
     fence(Ordering::Acquire);
     let eop = status & 2 != 0;
-    let pkt = if eop && !r.split && status & 0x9700 == 0 {
-        r.receive((r.rx.read(i, 2) & 0xffff) as usize)
+    let received = if eop && !r.split && status & 0x9700 == 0 {
+        r.receive((r.rx.read(i, 2) & 0xffff) as usize, pkt)
     } else {
         None
     };
-    r.split = !eop;
-    rearm(r, i);
-    r.head = next(i);
-    fence(Ordering::SeqCst);
-    regs.write32(RDT, i as u32);
-    pkt
+    recycle(r, eop);
+    received
 }
 
-pub fn transmit(regs: &Mmio, r: &mut Rings, len: u32) {
+pub fn transmit(r: &Rings, len: u32) {
     let addr = r.tx.buffer(r.tail);
     r.tx.write(
         r.tail,
         [addr as u32, (addr >> 32) as u32, len | 0x0b00_0000, 0],
     );
-    r.tail = next(r.tail);
-    fence(Ordering::SeqCst);
-    regs.write32(TDT, r.tail as u32);
 }

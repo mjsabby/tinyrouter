@@ -18,17 +18,25 @@ pub struct PacketBuf {
 }
 
 impl PacketBuf {
+    pub const EMPTY: Self = Self {
+        buf: [0; FRAME_SIZE],
+        len: 0,
+    };
+
     pub fn zeroed(len: usize) -> Option<Self> {
-        (len <= FRAME_SIZE).then_some(Self {
-            buf: [0; FRAME_SIZE],
-            len,
-        })
+        (len <= FRAME_SIZE).then_some(Self { len, ..Self::EMPTY })
     }
 
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        let mut packet = Self::zeroed(data.len())?;
-        put(&mut packet.buf, 0, data)?;
+        let mut packet = Self::EMPTY;
+        packet.copy_from(data)?;
         Some(packet)
+    }
+
+    pub fn copy_from(&mut self, data: &[u8]) -> Option<()> {
+        put(&mut self.buf, 0, data)?;
+        self.len = data.len();
+        Some(())
     }
 
     pub fn bytes(&self) -> &[u8] {

@@ -198,7 +198,7 @@ impl<const N: usize> RouterEngine<N> {
                 "STATS" => "stats",
                 "REBOOT" => "reboot",
                 "SHOW_TABLES" => match words.next() {
-                    Some(t @ ("routes" | "ndp" | "arp" | "flows" | "rules")) => t,
+                    Some(t @ ("routes" | "ndp" | "arp" | "flows" | "rules" | "perf")) => t,
                     None => "flows",
                     _ => "",
                 },
@@ -265,9 +265,9 @@ impl<const N: usize> RouterEngine<N> {
             *self.rules.iter_mut().find(|r| **r == Some(rule))? = None;
         }
         if lan.is_ipv4() {
-            self.nat.remove_rule(rule);
+            self.nat.remove_rule(rule, self.now);
         } else {
-            self.fw.remove_rule(rule);
+            self.fw.remove_rule(rule, self.now);
         }
         Some(())
     }
@@ -303,6 +303,32 @@ impl<const N: usize> RouterEngine<N> {
                 )?;
                 for (i, s) in self.stats.ports.iter().take(self.links().len()).enumerate() {
                     writeln!(out, "{i} rx={} tx={} drops={}", s.rx, s.tx, s.drops)?;
+                }
+            }
+            "perf" => {
+                writeln!(
+                    out,
+                    "uptime_ms={} nat44_new={} nat44_expired={} fw6_new={} fw6_expired={}",
+                    self.now.saturating_sub(self.started),
+                    self.nat.admissions,
+                    self.nat.expirations,
+                    self.fw.admissions,
+                    self.fw.expirations,
+                )?;
+                for (i, s) in self.stats.ports.iter().take(self.links().len()).enumerate() {
+                    writeln!(
+                        out,
+                        "{i} rx={} rx_bursts={} rx_full={} rx_db={} tx={} tx_db={} tx_low={} tx_drops={} drops={}",
+                        s.rx,
+                        s.rx_bursts,
+                        s.rx_full,
+                        s.rx_db,
+                        s.tx,
+                        s.tx_db,
+                        s.tx_low,
+                        s.tx_drops,
+                        s.drops
+                    )?;
                 }
             }
             "rules" => {

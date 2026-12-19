@@ -42,6 +42,8 @@ struct MockNic {
     mtu: u16,
     full: bool,
     rx: VecDeque<PacketBuf>,
+    rx_pending: bool,
+    staged: VecDeque<PacketBuf>,
     tx: VecDeque<PacketBuf>,
 }
 
@@ -52,6 +54,8 @@ impl MockNic {
             mtu: 1500,
             full: false,
             rx: VecDeque::new(),
+            rx_pending: false,
+            staged: VecDeque::new(),
             tx: VecDeque::new(),
         }
     }
@@ -69,14 +73,27 @@ impl NicDriver for MockNic {
     }
     fn reclaim_tx(&mut self) {}
     fn try_rx(&mut self) -> Option<PacketBuf> {
-        self.rx.pop_front()
+        let pkt = self.rx.pop_front()?;
+        self.rx_pending = true;
+        Some(pkt)
     }
     fn try_tx(&mut self, pkt: PacketBuf) -> Result<(), PacketBuf> {
         if self.full {
             return Err(pkt);
         }
-        self.tx.push_back(pkt);
+        self.staged.push_back(pkt);
         Ok(())
+    }
+    fn flush(&mut self) -> Doorbells {
+        let tx = !self.staged.is_empty();
+        if tx {
+            self.tx.append(&mut self.staged);
+        }
+        Doorbells {
+            rx: core::mem::take(&mut self.rx_pending),
+            tx,
+            tx_low: false,
+        }
     }
 }
 
@@ -281,6 +298,142 @@ fn local_tcp_is_silent_and_counted_and_echo_still_works() {
 }
 
 #[test]
+fn a_full_burst_and_a_single_remaining_frame_each_publish_once() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    for n in 0..33u8 {
+        let data = [n; 64];
+        let mut pkt = udp(H4.into(), R4.into(), 4000, 53, &data[n as usize..]).unwrap();
+        ethernet(&mut pkt, HOST, LAN, V4).unwrap();
+        lab.nics[1].rx.push_back(pkt);
+    }
+    let mut scratch = PacketBuf::EMPTY;
+    let before = lab.r.stats.ports;
+    for (burst, count) in [(1, 32), (2, 33)] {
+        lab.r.poll_with_buffer(&mut lab.nics, 1000, &mut scratch);
+        let ports = &lab.r.stats.ports;
+        assert_eq!(ports[0].tx_db - before[0].tx_db, burst);
+        assert_eq!(ports[1].rx_db - before[1].rx_db, burst);
+        assert_eq!(ports[1].rx_bursts - before[1].rx_bursts, burst);
+        assert_eq!(ports[1].rx_full - before[1].rx_full, 1);
+        assert_eq!(lab.nics[0].tx.len(), count);
+    }
+    for n in 0..33u8 {
+        let pkt = lab.take(0);
+        assert_eq!(inspect(&pkt).0.src, W4);
+        assert_eq!(&pkt.bytes()[42..], &[n; 64][n as usize..]);
+    }
+}
+
+#[test]
+fn perf_distinguishes_repeated_packets_queue_drops_and_flow_expiry() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    let query = udp(H4.into(), R4.into(), 4000, 53, b"q").unwrap();
+    lab.rx(1, query.clone());
+    lab.take(0);
+    lab.nics[0].full = true;
+    lab.rx(1, query);
+    lab.empty();
+    let report = lab.command(EPOCH + 1, "SHOW_TABLES perf");
+    let text = core::str::from_utf8(&report).unwrap();
+    assert!(text.contains("nat44_new=1 nat44_expired=0"));
+    assert!(text.lines().nth(1).unwrap().contains("tx_drops=1 drops=1"));
+
+    lab.tick(121_001);
+    let mut out = [0; mgmt::MAX_TEXT];
+    let n = lab.r.serial("perf", &mut out);
+    assert!(
+        core::str::from_utf8(&out[..n])
+            .unwrap()
+            .contains("nat44_new=1 nat44_expired=1")
+    );
+}
+
+#[test]
+#[ignore = "host timing only; run with --release -- --ignored --nocapture"]
+fn established_nat44_reply_cost() {
+    use std::{hint::black_box, time::Instant};
+
+    // Replay a full burst without timing VecDeque operations or packet construction.
+    struct Replay {
+        mac: Mac,
+        input: Option<PacketBuf>,
+        sent: usize,
+    }
+
+    impl NicDriver for Replay {
+        fn mac_addr(&self) -> Mac {
+            self.mac
+        }
+        fn mtu(&self) -> u16 {
+            1500
+        }
+        fn link_up(&self) -> bool {
+            true
+        }
+        fn reclaim_tx(&mut self) {}
+        fn try_rx(&mut self) -> Option<PacketBuf> {
+            self.input.clone()
+        }
+        fn try_tx(&mut self, pkt: PacketBuf) -> Result<(), PacketBuf> {
+            self.enqueue_tx(&pkt);
+            Ok(())
+        }
+        fn try_rx_into(&mut self, pkt: &mut PacketBuf) -> Option<()> {
+            pkt.copy_from(black_box(self.input.as_ref()?.bytes()))
+        }
+        fn enqueue_tx(&mut self, pkt: &PacketBuf) -> bool {
+            black_box(pkt.bytes());
+            self.sent += 1;
+            true
+        }
+    }
+
+    for others in [0, 240] {
+        let mut lab = Lab::new();
+        for ip in (2..=254)
+            .map(|n| Ipv4Addr::new(192, 168, 100, n))
+            .filter(|&ip| ip != H4)
+            .take(others)
+        {
+            lab.rx(1, arp_frame(HOST, ip, L4, None).unwrap());
+            lab.clear();
+        }
+        lab.neighbors();
+        lab.rx(1, udp(H4.into(), R4.into(), 4000, 53, b"query").unwrap());
+        let port = inspect(&lab.take(0)).1.src;
+        let mut reply = udp(R4.into(), W4.into(), 53, port, &[42; 18]).unwrap();
+        ethernet(&mut reply, GATE, WAN, V4).unwrap();
+        let mut nics = [WAN, LAN].map(|mac| Replay {
+            mac,
+            input: None,
+            sent: 0,
+        });
+        nics[0].input = Some(reply);
+        let mut scratch = PacketBuf::EMPTY;
+        lab.r.poll_with_buffer(&mut nics, 1000, &mut scratch);
+        assert_eq!(inspect(&scratch).1.dst, 4000);
+        let packets = 10_000 * nics[1].sent;
+        let mut samples = [0; 7];
+        for ns in &mut samples {
+            nics[1].sent = 0;
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                lab.r.poll_with_buffer(&mut nics, 1000, &mut scratch);
+            }
+            *ns = start.elapsed().as_nanos();
+            assert_eq!(nics[1].sent, packets);
+        }
+        samples.sort_unstable();
+        std::println!(
+            "LAN neighbors ahead={others}: {:.1} ns/reply",
+            samples[3] as f64 / packets as f64
+        );
+    }
+}
+
+#[test]
 fn arp_holds_retries_and_nat44_round_trips_all_protocols() {
     let mut lab = Lab::new();
     lab.rx(1, arp_frame(HOST, H4, L4, None).unwrap());
@@ -449,9 +602,59 @@ fn nat_port_is_endpoint_independent_but_filtering_is_not() {
         );
         assert_eq!(inspect(&lab.take(1)).1.dst, 4040);
     }
+    // Only the valid reply may refresh its peer, even on a shared port.
+    lab.tick(120_000);
+    lab.neighbors();
+    let reply = udp(R4.into(), W4.into(), 53, port, b"expired TTL").unwrap();
+    lab.rx(
+        0,
+        frame(R4.into(), W4.into(), UDP, 1, &reply.bytes()[34..]).unwrap(),
+    );
+    assert_eq!(inspect(&lab.take(0)).1.flags, 11);
+    lab.rx(0, udp(G4.into(), W4.into(), 123, port, b"fresh").unwrap());
+    assert_eq!(inspect(&lab.take(1)).1.dst, 4040);
     lab.tick(121_001);
+    assert_eq!(lab.r.active_flows(), (1, 0));
     lab.rx(0, udp(R4.into(), W4.into(), 53, port, b"late").unwrap());
     lab.empty();
+}
+
+#[test]
+fn a_saved_return_slot_cannot_refresh_another_peer_or_an_expired_flow() {
+    let mut nat = Table::<1, 1>::new();
+    let key = Key {
+        proto: UDP,
+        lan: H4.into(),
+        port: 1234,
+        remote: R4.into(),
+        service: 53,
+    };
+    let seg = Segment::default();
+    let port = nat.admit(key, 0, seg, true, Some(0)).unwrap();
+    let reply = Key {
+        lan: W4.into(),
+        port,
+        ..key
+    };
+    let old = nat.reverse(reply, 1, &[]).unwrap();
+    let next = Key {
+        service: 123,
+        ..key
+    };
+    assert_eq!(nat.admit(next, 2, seg, true, Some(0)), Some(port));
+    assert_eq!(nat.admit_inbound(old, 3, seg), None);
+    let current = nat
+        .reverse(
+            Key {
+                service: 123,
+                ..reply
+            },
+            4,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(nat.admit_inbound(current, 120_002, seg), None);
+    assert_eq!(nat.active(120_002), 0);
 }
 
 #[test]
@@ -496,6 +699,19 @@ fn icmp4_pmtu_requires_active_tuple_and_translates_quoted_headers_both_ways() {
     let received = lab.take(1);
     assert_eq!(inspect(&received).0.dst, H4);
     assert_eq!(word(received.bytes(), 62), Some(1234));
+
+    // A static forward is not itself proof that the quoted packet was sent.
+    assert_eq!(
+        lab.command(EPOCH + 1, "ADD_PORT_FWD UDP 1200 192.168.100.80 80"),
+        b"OK\n"
+    );
+    let quote = udp(W4.into(), R4.into(), 1200, 53, b"static").unwrap();
+    lab.rx(0, error(G4, W4, &quote.bytes()[14..]));
+    lab.empty();
+    lab.rx(0, udp(R4.into(), W4.into(), 53, 1200, b"query").unwrap());
+    lab.take(1);
+    lab.rx(0, error(G4, W4, &quote.bytes()[14..]));
+    assert_eq!(word(lab.take(1).bytes(), 62), Some(80));
 }
 
 #[test]
@@ -653,6 +869,30 @@ fn dad_conflict_does_not_publish_or_answer_for_the_duplicate() {
     assert!(lab.r.port(1).unwrap().global.ready().is_none());
     lab.clear();
     lab.rx(1, ns(H6, L6, HOST));
+    lab.empty();
+}
+
+#[test]
+fn neighbor_hints_do_not_confuse_same_suffix_hosts_or_survive_a_flush() {
+    let mut lab = Lab::new();
+    lab.neighbors();
+    let other = Ipv6Addr::from_bits(H6.to_bits() + 256);
+    for host in [H6, other] {
+        lab.rx(1, udp(host.into(), R6.into(), 4000, 53, b"q").unwrap());
+        lab.take(0);
+    }
+    let reply = |host: Ipv6Addr| udp(R6.into(), host.into(), 53, 4000, b"a").unwrap();
+    lab.rx(0, reply(H6));
+    assert_eq!(inspect(&lab.take(1)).1.dst, 4000);
+    lab.rx(0, reply(other));
+    let query = lab.take(1);
+    assert_eq!(inspect(&query).1.flags, 135);
+    assert_eq!(ip6(query.bytes(), 62), Some(other));
+    lab.r.port_mut(1).unwrap().cache.flush(true);
+    lab.rx(0, reply(H6));
+    let query = lab.take(1);
+    assert_eq!(inspect(&query).1.flags, 135);
+    assert_eq!(ip6(query.bytes(), 62), Some(H6));
     lab.empty();
 }
 
@@ -852,6 +1092,8 @@ fn authenticated_management_ipv4_ipv6_replay_direction_and_port_rules() {
         lab.command(seq + 6, "SHOW_TABLES rules"),
         b"UDP 53 2001:db8:2::50 53\n"
     );
+    assert_eq!(lab.command(seq + 7, "REBOOT"), b"rebooting\n");
+    assert!(lab.r.reboot_requested());
 }
 
 #[test]

@@ -61,6 +61,8 @@ pub struct Rings {
     pub tail: usize,
     pub clean: usize,
     pub split: bool,
+    pub rx_pending: Option<u32>,
+    pub tx_pending: bool,
 }
 
 impl Rings {
@@ -82,24 +84,25 @@ impl Rings {
             tail: 0,
             clean: 0,
             split: false,
+            rx_pending: None,
+            tx_pending: false,
         })
     }
 
-    pub fn receive(&self, len: usize) -> Option<PacketBuf> {
+    pub fn tx_free(&self) -> usize {
+        // Keep one slot empty so tail == clean always means idle.
+        self.clean.wrapping_sub(next(self.tail)) & LAST
+    }
+
+    pub fn receive(&self, len: usize, pkt: &mut PacketBuf) -> Option<()> {
         if !(14..=FRAME_SIZE).contains(&len) {
             return None;
         }
-        let mut pkt = PacketBuf::zeroed(len)?;
-        // SAFETY: Caller observed descriptor completion then acquired. This
-        // private RX buffer cannot be recycled until after the bounded copy.
-        unsafe {
-            copy_nonoverlapping(
-                self.rx.buffer(self.head) as *const u8,
-                pkt.bytes_mut().as_mut_ptr(),
-                len,
-            );
-        }
-        Some(pkt)
+        // SAFETY: The caller acquired the completed descriptor. These bytes
+        // are initialized and CPU-owned until the caller rearms it.
+        let data =
+            unsafe { core::slice::from_raw_parts(self.rx.buffer(self.head) as *const u8, len) };
+        pkt.copy_from(data)
     }
 
     pub fn transmit(&self, pkt: &PacketBuf) -> u32 {

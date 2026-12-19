@@ -67,6 +67,12 @@ impl Key {
             | u64::from(self.proto) << 32
             | u64::from(self.port) << 16
             | u64::from(self.service);
+        // Both IPv4 addresses fit in one word. Keep the full tuple and
+        // mapping domain without hashing the padding of two IPv6 addresses.
+        if let (IpAddr::V4(lan), IpAddr::V4(remote)) = (self.lan, self.remote) {
+            let addresses = u64::from(lan.to_bits()) << 32 | u64::from(remote.to_bits());
+            return siphash(secret, [head, addresses]) as usize;
+        }
         let ([a, b], [c, d]) = (wide(self.lan), wide(self.remote));
         siphash(secret, [head, a, b, c, d]) as usize
     }
@@ -197,6 +203,14 @@ struct Mapping {
     peers: u16,
 }
 
+/// A dynamic reply has a verified peer slot. A static rule only names a
+/// destination and still needs normal admission after forwarding checks.
+pub struct Inbound {
+    pub key: Key,
+    public: u16,
+    slot: Option<usize>,
+}
+
 /// The firewall uses only the peer table (M=0). NAT adds a separate
 /// endpoint-independent address/port map, indexed in reverse by public port.
 pub struct Table<const N: usize, const M: usize = 0> {
@@ -207,6 +221,8 @@ pub struct Table<const N: usize, const M: usize = 0> {
     secret: [u64; 2],
     inbound: usize,
     cursor: usize,
+    pub admissions: u64,
+    pub expirations: u64,
 }
 
 impl<const N: usize, const M: usize> Table<N, M> {
@@ -218,6 +234,8 @@ impl<const N: usize, const M: usize> Table<N, M> {
             secret: [0; 2],
             inbound: 0,
             cursor: 0,
+            admissions: 0,
+            expirations: 0,
         }
     }
 
@@ -242,14 +260,14 @@ impl<const N: usize, const M: usize> Table<N, M> {
             .count()
     }
 
-    pub fn remove_rule(&mut self, rule: Rule) {
+    pub fn remove_rule(&mut self, rule: Rule, now: u64) {
         for i in 0..N {
             if self.slots.get(i).is_some_and(|slot| {
                 slot.is_some_and(|e| {
                     e.key.lan == rule.lan && e.key.port == rule.port && e.key.proto == rule.proto
                 })
             }) {
-                self.retire(i);
+                self.retire(i, now);
             }
         }
     }
@@ -268,12 +286,15 @@ impl<const N: usize, const M: usize> Table<N, M> {
         (N / 4).max(16)
     }
 
-    fn retire(&mut self, i: usize) {
+    fn retire(&mut self, i: usize, now: u64) {
         let Some(Some(entry)) = self.slots.get_mut(i) else {
             return;
         };
         if entry.expires == 0 {
             return;
+        }
+        if entry.expires <= now {
+            self.expirations = self.expirations.saturating_add(1);
         }
         entry.expires = 0;
         let (lan, from_wan, public) = (entry.key.lan, entry.from_wan, entry.public);
@@ -302,7 +323,7 @@ impl<const N: usize, const M: usize> Table<N, M> {
                 .get(i)
                 .is_some_and(|e| e.is_some_and(|e| e.expires != 0 && e.expires <= now))
             {
-                self.retire(i);
+                self.retire(i, now);
             }
             self.cursor = if i.saturating_add(1) >= N {
                 0
@@ -403,6 +424,15 @@ impl<const N: usize, const M: usize> Table<N, M> {
         Some(self.slots.get(i)?.as_ref()?.public)
     }
 
+    /// A quoted packet needs a live peer even when a static rule exists.
+    pub fn related(&self, key: Key, now: u64, rules: &[Option<Rule>]) -> Option<Key> {
+        let target = self.reverse(key, now, rules)?;
+        if target.slot.is_none() && self.public(target.key, now)? != target.public {
+            return None;
+        }
+        Some(target.key)
+    }
+
     /// `create` is None for return-only traffic, zero for a dynamic port, or
     /// a reserved port for a static forward. The dynamic port is a reverse index.
     pub fn admit(
@@ -413,7 +443,31 @@ impl<const N: usize, const M: usize> Table<N, M> {
         outbound: bool,
         create: Option<u16>,
     ) -> Option<u16> {
-        let mut found = self.find(key, now);
+        self.admit_at(key, now, seg, outbound, create, self.find(key, now))
+    }
+
+    pub fn admit_inbound(&mut self, target: Inbound, now: u64, seg: Segment) -> Option<u16> {
+        let Inbound { key, public, slot } = target;
+        let Some(i) = slot else {
+            return self.admit(key, now, seg, false, Some(public));
+        };
+        // Fail closed if the slot has expired or been reused since reverse().
+        let entry = self.slots.get(i)?.as_ref()?;
+        if entry.expires <= now || entry.public != public || entry.key != key {
+            return None;
+        }
+        self.admit_at(key, now, seg, false, None, Some((i, true)))
+    }
+
+    fn admit_at(
+        &mut self,
+        key: Key,
+        now: u64,
+        seg: Segment,
+        outbound: bool,
+        create: Option<u16>,
+        mut found: Option<(usize, bool)>,
+    ) -> Option<u16> {
         if let Some((i, true)) = found
             && key.proto == TCP
             && seg.flags & 0x17 == 2
@@ -422,7 +476,7 @@ impl<const N: usize, const M: usize> Table<N, M> {
             // A new connection needs its own authorization and accounting.
             // Return-only traffic must not reopen an old outbound pinhole.
             create?;
-            self.retire(i);
+            self.retire(i, now);
             found = Some((i, false));
         }
         let i = if let Some((i, true)) = found {
@@ -447,14 +501,14 @@ impl<const N: usize, const M: usize> Table<N, M> {
             let mut slot = found.map(|(i, _)| i);
             if let Some(scope) = spent {
                 let displaced = self.displace(key, now, scope)?;
-                self.retire(displaced);
+                self.retire(displaced, now);
                 slot.get_or_insert(displaced);
             }
             let i = match slot {
                 Some(i) => i,
                 None => self.displace(key, now, Scope::Any)?,
             };
-            self.retire(i);
+            self.retire(i, now);
             let public = if M != 0 && requested == 0 {
                 self.bind(key)?
             } else {
@@ -482,6 +536,7 @@ impl<const N: usize, const M: usize> Table<N, M> {
                 lan_ack: None,
                 lan_isn: 0,
             });
+            self.admissions = self.admissions.saturating_add(1);
             i
         };
         let entry = self.slots.get_mut(i)?.as_mut()?;
@@ -493,18 +548,32 @@ impl<const N: usize, const M: usize> Table<N, M> {
     }
 
     /// Sharing one external port does not give arbitrary WAN hosts a pinhole.
-    pub fn reverse(&self, key: Key, now: u64) -> Option<Key> {
-        let i = usize::from(key.port.checked_sub(FIRST_DYNAMIC)?);
-        let mapping = self.mappings.get(i)?.as_ref()?;
-        if mapping.peers == 0 || mapping.proto != key.proto {
-            return None;
-        }
-        let peer = Key {
-            lan: mapping.ip.into(),
-            port: mapping.port,
-            ..key
+    pub fn reverse(&self, mut key: Key, now: u64, rules: &[Option<Rule>]) -> Option<Inbound> {
+        let public = key.port;
+        let slot = if let Some(port) = public.checked_sub(FIRST_DYNAMIC) {
+            let mapping = self.mappings.get(usize::from(port))?.as_ref()?;
+            if mapping.peers == 0 || mapping.proto != key.proto {
+                return None;
+            }
+            key.lan = mapping.ip.into();
+            key.port = mapping.port;
+            let (i, true) = self.find(key, now)? else {
+                return None;
+            };
+            if self.slots.get(i)?.as_ref()?.public != public {
+                return None;
+            }
+            Some(i)
+        } else {
+            let rule = rules
+                .iter()
+                .flatten()
+                .find(|r| r.lan.is_ipv4() && r.proto == key.proto && r.public == public)?;
+            key.lan = rule.lan;
+            key.port = rule.port;
+            None
         };
-        (self.public(peer, now)? == key.port).then_some(peer)
+        Some(Inbound { key, public, slot })
     }
 }
 

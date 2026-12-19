@@ -378,13 +378,13 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             put(&mut b, 268, &c.server.octets())?;
             b[272] = 255;
         }
-        let pkt = udp(src.into(), dst.into(), 68, 67, &b)?;
+        let mut pkt = udp(src.into(), dst.into(), 68, 67, &b)?;
         let direct = p.on_link(dst.into());
         self.r.clients.four.sent(self.r.now);
         if dst == ALL4 {
-            self.send(WAN, BROADCAST, pkt)
+            self.send(WAN, BROADCAST, &mut pkt)
         } else {
-            self.resolve(WAN, if direct { dst } else { self.r.gw4? }.into(), pkt)
+            self.resolve(WAN, if direct { dst } else { self.r.gw4? }.into(), &mut pkt)
         }
     }
 
@@ -441,7 +441,11 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             put(&mut answer, 263, &self.r.cfg.dns[0].octets())?;
             put(&mut answer, 267, &self.r.cfg.dns[1].octets())?;
             put(&mut answer, 271, &[51, 4, 0, 0, 14, 16, 255])?;
-            return self.send(i, BROADCAST, udp(own.into(), ALL4.into(), 67, 68, &answer)?);
+            return self.send(
+                i,
+                BROADCAST,
+                &mut udp(own.into(), ALL4.into(), 67, 68, &answer)?,
+            );
         }
         let server = opts.server?;
         let c = &self.r.clients;
@@ -580,7 +584,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         self.send(
             WAN,
             multicast_mac(SERVERS),
-            udp(src.into(), SERVERS.into(), 546, 547, b.get(..at)?)?,
+            &mut udp(src.into(), SERVERS.into(), 546, 547, b.get(..at)?)?,
         )
     }
 

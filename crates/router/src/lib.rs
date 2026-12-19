@@ -17,6 +17,14 @@ pub const MAX_PORTS: usize = 4;
 const MAX_LANS: usize = MAX_PORTS - 1;
 pub const MANAGEMENT_PORT: u16 = 51800;
 
+/// Runtime notifications issued by one flush, not initialization writes.
+#[derive(Default)]
+pub struct Doorbells {
+    pub rx: bool,
+    pub tx: bool,
+    pub tx_low: bool,
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "A failed transmit must return ownership without allocation"
@@ -32,6 +40,19 @@ pub trait NicDriver {
     fn try_rx(&mut self) -> Option<PacketBuf>;
     fn try_tx(&mut self, pkt: PacketBuf) -> Result<(), PacketBuf>;
     fn reclaim_tx(&mut self);
+
+    /// The polling path can reuse storage and defer doorbells until flush().
+    fn try_rx_into(&mut self, pkt: &mut PacketBuf) -> Option<()> {
+        *pkt = self.try_rx()?;
+        Some(())
+    }
+    fn enqueue_tx(&mut self, pkt: &PacketBuf) -> bool {
+        self.try_tx(pkt.clone()).is_ok()
+    }
+    /// Publish recycled RX descriptors and queued TX, even on a partial poll.
+    fn flush(&mut self) -> Doorbells {
+        Doorbells::default()
+    }
 }
 
 #[derive(Clone, Copy)]

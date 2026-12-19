@@ -130,7 +130,7 @@ Queues, neighbor caches, unresolved packets and DHCP pools are also bounded.
 
 ## Management
 
-COM1 uses 115200 8N1. Commands are `if`, `stats`, `routes`, `arp`, `ndp`,
+COM1 uses 115200 8N1. Commands are `if`, `stats`, `perf`, `routes`, `arp`, `ndp`,
 `rules` and `reboot`. Neighbor and rule output accept a row offset. The console
 is physically trusted. There is no password prompt or serial rule editor.
 
@@ -139,6 +139,7 @@ For UDP/51800 on a LAN address:
 ```sh
 target/release/mgmt-cli config/mgmt.key 192.168.100.1 PING
 target/release/mgmt-cli config/mgmt.key 192.168.100.1 STATS
+target/release/mgmt-cli config/mgmt.key 192.168.100.1 SHOW_TABLES perf
 target/release/mgmt-cli config/mgmt.key 192.168.100.1 SHOW_TABLES ndp 0
 target/release/mgmt-cli config/mgmt.key 192.168.100.1 ADD_PORT_FWD TCP 443 192.168.100.25 8443
 target/release/mgmt-cli config/mgmt.key 192.168.100.1 DEL_PORT_FWD TCP 443 192.168.100.25 8443
@@ -148,7 +149,9 @@ target/release/mgmt-cli config/mgmt.key 192.168.100.1 SHOW_TABLES rules
 
 The address can also be IPv6 (e.g. `fe80::1%eth0` with the appropriate
 address and Linux scope). `SHOW_TABLES` accepts `arp`, `ndp`, `routes`,
-`flows` or `rules`. Advance by 10 for the next neighbor or rule page.
+`flows`, `perf` or `rules`. Advance by 10 for the next neighbor or rule page.
+`perf` reports [cumulative forwarding counters](PERFORMANCE.md#counters)
+without scanning the flow tables.
 `REBOOT` resets the appliance. Rules are volatile.
 Use `TCP` or `UDP`, the external port, LAN host and LAN port. IPv4 reserves
 ports 49152-65535 for translations; IPv6 requires identical port numbers
@@ -179,6 +182,9 @@ an appliance from a memory snapshot; that can roll back both salt and
 counter. This is a project-specific protocol, not an audited standard.
 
 ## Verification and hardware bring-up
+
+See the [forwarding performance tracker](PERFORMANCE.md) for the throughput
+target, optimization work and physical measurement procedure.
 
 `cargo xtask test-qemu` runs the full suite with two `e1000` NICs and then
 two `e1000e` NICs. Use `cargo xtask test-qemu --nic e1000e` or `--nic e1000`
