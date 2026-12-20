@@ -8,6 +8,7 @@ mod flow;
 pub mod mgmt;
 mod neighbor;
 mod packet;
+mod prefix;
 
 use core::net::{Ipv4Addr, Ipv6Addr};
 pub use engine::{PortStats, RouterEngine, Stats};

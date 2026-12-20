@@ -109,8 +109,16 @@ The WAN link is not trusted further than these protocols require:
 - IPv6 for the delegated or configured prefix never leaves by the WAN,
   and nothing arriving there is accepted in its name. That covers a LAN
   /64 whose port has no link or whose router address is not usable yet,
-  one a LAN has just given up, and the part no LAN uses, which is
-  discarded.
+  every still-valid /64 a LAN has given up, and the part no LAN uses,
+  which is discarded. The same protection applies to connected WAN routes
+  and addresses obtained through SLAAC or IA_NA.
+- A withdrawn LAN /64 remains protected and is advertised with zero
+  lifetimes for one day, the maximum valid lifetime advertised to hosts.
+  Each LAN remembers 32 prefixes, including its active prefix and a
+  reserved configured fallback. When all slots are occupied, another
+  prefix is refused until a retired entry expires. Existing prefixes can
+  still be renewed or reactivated, and lease expiry can always withdraw
+  the active prefix and restore the fallback.
 - A duplicate-address conflict is probed again every minute.
 
 Only basic untagged Ethernet, ARP, IPv4/IPv6, ICMP, TCP, UDP and the

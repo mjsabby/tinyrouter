@@ -5,7 +5,8 @@ use crate::dhcp::{Clients, Pool};
 use crate::flow::{Inbound, Key, MAX_FLOWS, MAX_RULES, Rule, Table};
 use crate::neighbor::{Address, Cache, link_local, multicast_mac};
 use crate::packet::*;
-use crate::{Config, MANAGEMENT_PORT, MAX_PORTS, NicDriver};
+use crate::prefix::PrefixHistory;
+use crate::{Config, MANAGEMENT_PORT, MAX_LANS, MAX_PORTS, NicDriver};
 
 pub(crate) const WAN: usize = 0;
 const RX_BURST: usize = 32;
@@ -40,7 +41,7 @@ pub(crate) struct Port {
     pub announce_at: u64,
     /// When the last multicast router advertisement went out.
     pub announced: u64,
-    pub retired: Option<(Ipv6Addr, u64)>,
+    pub prefixes: PrefixHistory,
 }
 
 impl Port {
@@ -56,7 +57,7 @@ impl Port {
             leases: Pool::new(),
             announce_at: 0,
             announced: 0,
-            retired: None,
+            prefixes: PrefixHistory::new(),
         }
     }
 
@@ -102,6 +103,13 @@ pub(crate) fn host4(own: Ipv4Addr, len: u8, a: Ipv4Addr) -> bool {
     let mask = u32::MAX.checked_shr(u32::from(len)).unwrap_or(0);
     let host = a.to_bits() & mask;
     len >= 31 || (host != 0 && host != mask)
+}
+
+fn lan6(prefix: Option<(Ipv6Addr, u8)>, n: usize) -> Option<Ipv6Addr> {
+    let (base, len) = prefix?;
+    let mask = u128::MAX.checked_shl(128u32.checked_sub(u32::from(len))?)?;
+    let a = Ipv6Addr::from_bits((base.to_bits() & mask) | ((n as u128) << 64) | 1);
+    (prefix6(a, base, len) && routable6(a)).then_some(a)
 }
 
 pub struct RouterEngine<const N: usize = MAX_FLOWS> {
@@ -237,6 +245,7 @@ impl<const N: usize> RouterEngine<N> {
                     .lan_at(i.saturating_sub(1))
                     .ok_or("LAN must be an RFC1918 /24 host")?;
                 p.v4 = Some((a, 24));
+                p.prefixes.reserve(lan6(cfg.prefix, i.saturating_sub(1)));
             }
         }
         self.count = nics.len();
@@ -246,7 +255,8 @@ impl<const N: usize> RouterEngine<N> {
         }
         self.gw6 = cfg.wan6.map(|(_, g)| g);
         self.ports[WAN].global.set(cfg.wan6.map(|(a, _)| a));
-        self.delegate(cfg.prefix, u64::MAX, u64::MAX);
+        self.delegate(cfg.prefix, u64::MAX, u64::MAX)
+            .ok_or("IPv6 prefix history unavailable")?;
         self.clients.init(self.ports[WAN].mac, now);
         Ok(())
     }
@@ -377,16 +387,17 @@ impl<const N: usize> RouterEngine<N> {
 
     /// IPv6 space that belongs behind this router whether or not a LAN uses
     /// it at the moment: the prefix delegated now, the configured one a
-    /// delegation falls back to, and a /64 a LAN has just given up while
+    /// delegation falls back to, and every /64 a LAN has given up while
     /// its hosts may still hold addresses in it.
-    fn internal6(&self, a: Ipv6Addr) -> bool {
+    pub(crate) fn internal6(&self, a: Ipv6Addr) -> bool {
         let inside = |p: Option<(Ipv6Addr, u8)>| p.is_some_and(|(base, len)| prefix6(base, a, len));
         inside(self.prefix)
             || inside(self.cfg.prefix)
-            || self.links().iter().skip(1).any(|p| {
-                p.retired
-                    .is_some_and(|(old, until)| until > self.now && prefix6(old, a, 64))
-            })
+            || self
+                .links()
+                .iter()
+                .skip(1)
+                .any(|p| p.prefixes.contains(a, self.now))
     }
 
     /// Validate the information available in an offer without changing the
@@ -434,44 +445,60 @@ impl<const N: usize> RouterEngine<N> {
         Some(())
     }
 
-    pub(crate) fn delegate(&mut self, prefix: Option<(Ipv6Addr, u8)>, preferred: u64, valid: u64) {
-        self.preferred = preferred;
-        self.valid = valid;
+    pub(crate) fn can_delegate(&self, prefix: Option<(Ipv6Addr, u8)>) -> bool {
+        self.links()
+            .iter()
+            .skip(1)
+            .enumerate()
+            .all(|(i, p)| p.prefixes.can_assign(lan6(prefix, i), self.now))
+    }
+
+    pub(crate) fn delegate(
+        &mut self,
+        prefix: Option<(Ipv6Addr, u8)>,
+        preferred: u64,
+        valid: u64,
+    ) -> Option<()> {
         if self.prefix != prefix {
+            // Prepare every LAN before changing the lease or live routing
+            // state. An exhausted history must never evict a valid prefix.
+            let mut histories = [PrefixHistory::new(); MAX_LANS];
+            for (i, p) in self.links().iter().skip(1).enumerate() {
+                let h = histories.get_mut(i)?;
+                *h = p.prefixes;
+                h.assign(lan6(prefix, i), self.now)?;
+            }
             self.prefix = prefix;
             self.fw.clear();
-            // The operator's or the delegating server's prefix outranks an
-            // address the WAN autoconfigured or was lent inside it: a /64
-            // must never be on both sides of the firewall.
-            if let Some((base, len)) = prefix {
-                let inside =
-                    |a: Option<(Ipv6Addr, u64)>| a.is_some_and(|(a, _)| prefix6(base, a, len));
-                if inside(self.slaac) {
-                    self.slaac = None;
-                }
-                if inside(self.clients.na) {
-                    self.clients.na = None;
-                }
-                self.choose_wan6();
-            }
-            for (i, p) in self.ports.iter_mut().skip(1).enumerate() {
-                let addr = prefix.and_then(|(base, len)| {
-                    let mask = u128::MAX.checked_shl(128u32.checked_sub(u32::from(len))?)?;
-                    let a = Ipv6Addr::from_bits((base.to_bits() & mask) | ((i as u128) << 64) | 1);
-                    (prefix6(a, base, len) && routable6(a)).then_some(a)
-                });
-                if let Some(old) = p.global.ready()
-                    && Some(old) != addr
-                {
-                    p.retired = Some((old, self.now.saturating_add(7_200_000)));
-                } else if p.retired.is_some_and(|(old, _)| Some(old) == addr) {
-                    p.retired = None;
-                }
-                p.global.set(addr);
+            for (i, (p, history)) in self
+                .ports
+                .iter_mut()
+                .take(self.count)
+                .skip(1)
+                .zip(histories)
+                .enumerate()
+            {
+                p.prefixes = history;
+                p.global.set(lan6(prefix, i));
                 p.cache.flush(true);
                 p.announce_at = 0;
             }
+            // A packet queued under the old route must not escape after the
+            // destination becomes internal. Reachable gateway entries stay.
+            self.ports[WAN].cache.flush_pending(true);
+            // The protected LAN space outranks every learned WAN address,
+            // including one in a prefix that has just been retired.
+            if self.slaac.is_some_and(|(a, _)| self.internal6(a)) {
+                self.slaac = None;
+            }
+            if self.clients.na.is_some_and(|(a, _)| self.internal6(a)) {
+                self.clients.na = None;
+            }
+            self.choose_wan6();
         }
+        self.preferred = preferred;
+        self.valid = valid;
+        Some(())
     }
 
     /// Connected prefixes take precedence over the respective WAN default,
@@ -508,6 +535,9 @@ impl<const N: usize> RouterEngine<N> {
             }
         }
         if let Some((_, i)) = best {
+            if i == WAN && matches!(dst, IpAddr::V6(a) if self.internal6(a)) {
+                return None;
+            }
             return Some((i, dst));
         }
         let via = match dst {
