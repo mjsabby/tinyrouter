@@ -1501,3 +1501,4 @@ fn dhcp6_pd_and_ra_install_then_expire_native_routes() {
 
 mod fuzz;
 mod hardening;
+mod renumbering;

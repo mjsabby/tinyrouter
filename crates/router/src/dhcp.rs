@@ -588,14 +588,17 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         )
     }
 
-    fn restart6(&mut self) {
+    fn restart6(&mut self) -> Option<()> {
+        // Every LAN reserves its fallback and already owns a history slot
+        // for its active prefix, so withdrawal cannot exhaust the history.
+        self.r.delegate(self.r.cfg.prefix, u64::MAX, u64::MAX)?;
         let c = &mut self.r.clients;
         c.six.change(Phase::Discover, self.r.now);
         c.offered_pd = None;
         c.offered_na = None;
         c.na = None;
         self.r.choose_wan6();
-        self.r.delegate(self.r.cfg.prefix, u64::MAX, u64::MAX);
+        Some(())
     }
 
     pub(crate) fn dhcp6(&mut self, ip: Ip, b: &[u8]) -> Option<()> {
@@ -638,8 +641,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 match word(status, 0)? {
                     0 => {}
                     3 | 6 if message == 7 => {
-                        self.restart6();
-                        return Some(());
+                        return self.restart6();
                     }
                     _ => return None,
                 }
@@ -672,29 +674,32 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
         }
         let Some((a, bits, preferred, valid)) = chosen else {
             if withdrawn && message == 7 {
-                self.restart6();
-                return Some(());
+                return self.restart6();
             }
             return None;
         };
         let valid = valid.min(MAX_LEASE);
         let preferred = preferred.min(valid);
         let na = self.r.cfg.request_na.then(|| ia_addr(opts)).flatten();
-        if [
-            self.r.cfg.wan6.map(|v| v.0),
-            self.r.slaac.map(|v| v.0),
-            na.map(|v| v.0),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|w| prefix6(w, a, bits))
+        if na.is_some_and(|(addr, _)| self.r.internal6(addr))
+            || [
+                self.r.cfg.wan6.map(|v| v.0),
+                self.r.slaac.map(|v| v.0),
+                na.map(|v| v.0),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|w| prefix6(w, a, bits))
         {
             return None;
         }
         let offer = Some((a, bits));
-        let c = &mut self.r.clients;
-        match (c.six.phase, *b.first()?) {
+        if !self.r.can_delegate(offer) {
+            return None;
+        }
+        match (self.r.clients.six.phase, message) {
             (Phase::Discover, 2) => {
+                let c = &mut self.r.clients;
                 c.offered_pd = offer;
                 c.offered_na = na.map(|(addr, _)| addr);
                 put(&mut c.server6, 0, server)?;
@@ -703,6 +708,10 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 self.send6()
             }
             (Phase::Request | Phase::Renew | Phase::Rebind, 7) => {
+                let (t1, t2) = (long(ia, 4)?, long(ia, 8)?);
+                self.r
+                    .delegate(offer, until(now, preferred), until(now, valid))?;
+                let c = &mut self.r.clients;
                 put(&mut c.server6, 0, server)?;
                 c.id_len = server.len();
                 c.offered_pd = offer;
@@ -711,11 +720,8 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 // RFC 8415 21.21: unset T1/T2 default to 0.5 and 0.8 of the
                 // preferred lifetime, so renewal precedes deprecation.
                 let basis = if preferred == 0 { valid } else { preferred };
-                c.six
-                    .bound(now, valid, long(ia, 4)?, long(ia, 8)?, basis, (4, 5));
+                c.six.bound(now, valid, t1, t2, basis, (4, 5));
                 self.r.choose_wan6();
-                self.r
-                    .delegate(offer, until(now, preferred), until(now, valid));
                 Some(())
             }
             _ => None,

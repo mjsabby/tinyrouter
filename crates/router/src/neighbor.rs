@@ -3,11 +3,14 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::NicDriver;
 use crate::engine::{Poll, RouterEngine, WAN};
 use crate::packet::*;
+use crate::prefix::{MAX_LAN_PREFIXES, MAX_LAN_VALID};
 
 pub const NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 pub const ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 const CAPACITY: usize = 256;
 const TWO_HOURS: u64 = 7_200_000;
+const RA_CAPACITY: usize = 88 + 32 * MAX_LAN_PREFIXES;
+const _: () = assert!(40 + RA_CAPACITY <= 1280);
 
 pub fn link_local([a, b, c, d, e, f]: Mac) -> Ipv6Addr {
     Ipv6Addr::from_bits(
@@ -129,6 +132,10 @@ impl Cache {
                 *slot = None;
             }
         }
+        self.flush_pending(v6);
+    }
+
+    pub fn flush_pending(&mut self, v6: bool) {
         for pkt in &mut self.pending {
             if pkt.as_ref().is_some_and(|(ip, _)| ip.is_ipv6() == v6) {
                 *pkt = None;
@@ -222,12 +229,16 @@ fn nd_options(mut b: &[u8], mac: Mac, expected: u8) -> Option<()> {
 
 impl<const N: usize> RouterEngine<N> {
     pub(crate) fn choose_wan6(&mut self) {
-        let ip = self
-            .clients
-            .na
-            .or(self.slaac)
-            .map(|(a, _)| a)
-            .or(self.cfg.wan6.map(|(a, _)| a));
+        let live =
+            |a: Option<(Ipv6Addr, u64)>| a.filter(|(_, until)| *until > self.now).map(|(a, _)| a);
+        let ip = [
+            live(self.clients.na),
+            live(self.slaac),
+            self.cfg.wan6.map(|(a, _)| a),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|a| !self.internal6(*a));
         if let Some(p) = self.port_mut(WAN) {
             p.global.set(ip);
         }
@@ -378,7 +389,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             self.send(i, multicast_mac(ROUTERS), &mut pkt)?;
             self.r.port_mut(i)?.announce_at = self.r.now.saturating_add(4000);
         } else {
-            let mut b = [0; 120];
+            let mut b = [0; RA_CAPACITY];
             put(&mut b, 0, &[134, 0, 0, 0, 64])?;
             let active = self.r.gw6.is_some() && p.global.ready().is_some();
             set16(&mut b, 6, if active { 1800 } else { 0 })?;
@@ -389,7 +400,9 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             let mut len = 32usize;
             let mut interval = 200_000;
             if let Some(own) = p.global.ready() {
-                let remaining = |t: u64| (t.saturating_sub(self.r.now) / 1000).min(86400) as u32;
+                let remaining = |t: u64| {
+                    (t.saturating_sub(self.r.now) / 1000).min(u64::from(MAX_LAN_VALID)) as u32
+                };
                 let valid = remaining(self.r.valid);
                 interval = interval.min(u64::from(valid).saturating_mul(300).max(3000));
                 put(&mut b, 32, &[3, 4, 64, 0xc0])?;
@@ -405,17 +418,11 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                 put(&mut b, 72, &self.r.cfg.dns6.octets())?;
                 len = 88;
             }
-            if let Some((old, until)) = p.retired
-                && until > self.r.now
-            {
-                // Explicitly deprecate the previous /64 instead of leaving
-                // clients to use it until a previously advertised lifetime ends.
+            for old in p.prefixes.retired(self.r.now) {
+                // Withdraw every stale /64 for at least the longest valid
+                // lifetime any LAN advertisement could have given it.
                 put(&mut b, len, &[3, 4, 64, 0xc0])?;
-                put(
-                    &mut b,
-                    len.checked_add(16)?,
-                    &(old.to_bits() & (u128::MAX << 64)).to_be_bytes(),
-                )?;
+                put(&mut b, len.checked_add(16)?, &old.octets())?;
                 len = len.checked_add(32)?;
             }
             let (dst, mac) = to.unwrap_or((NODES, multicast_mac(NODES)));
@@ -458,13 +465,9 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
                     let addr = Ipv6Addr::from_bits(
                         (prefix.to_bits() & (u128::MAX << 64)) | u128::from(id),
                     );
-                    // Never an address inside a LAN prefix, delegated now or
-                    // configured as the fallback a delegation returns to.
-                    let lan =
-                        |p: Option<(Ipv6Addr, u8)>| p.is_some_and(|(p, n)| prefix6(p, addr, n));
                     let valid = u64::from(seconds).saturating_mul(1000);
                     let until = match held {
-                        _ if lan(self.r.prefix) || lan(self.r.cfg.prefix) => None,
+                        _ if self.r.internal6(addr) => None,
                         // RFC 4862 5.5.3(e): an unauthenticated advertisement
                         // may extend the lifetime of an address in use, but
                         // not cut what remains of it below two hours.
@@ -620,6 +623,7 @@ impl<const N: usize, D: NicDriver> Poll<'_, N, D> {
             let Some(p) = self.r.port_mut(i) else {
                 continue;
             };
+            p.prefixes.expire(now);
             if !p.up {
                 continue;
             }
